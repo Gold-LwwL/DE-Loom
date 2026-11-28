@@ -1,0 +1,32 @@
+# P0.6 字体与输入法 validation log
+# Date: 2026-11-28
+# Environment: Gentoo 2.18, fontconfig 2.18.4, freetype 26.7.20, harfbuzz 12.3.2,
+#              pango 1.58.2, cairo 1.18.6, Noto CJK / Microsoft YaHei installed, fcitx5 runtime present.
+
+## 1. Font stack availability (pkg-config)
+fontconfig OK, freetype2 OK, harfbuzz OK, pango OK, cairo OK.
+CJK fonts present: fc-list :lang=zh -> Noto Sans CJK (JP/HK/KR/SC/TC), Noto Serif CJK, Microsoft YaHei.
+
+## 2. Chinese rendering test (pango-view --no-display)
+command: pango-view --no-display --font="Noto Sans CJK SC 16" \
+           -t "Loom P0.6 字体验证：中文、English、混排 123 混合！" -o /tmp/p0.6-font.png
+result: PASS - PNG image data, 570 x 52, 8-bit/color RGB, non-interlaced (9606 bytes)
+=> Mixed Chinese/English/digits render through the FreeType/HarfBuzz/Pango/Fontconfig pipeline;
+   CJK glyph fallback works.
+
+## 3. Input method environment and embedding focus
+fcitx5 started on DISPLAY=:0 with XMODIFIERS=@im=fcitx; XIM server addon loaded, classicui created.
+Embedded-xterm test (tools/xintest):
+  - reparent xterm into Loom host: attach OK
+  - XSetInputFocus to embedded client: FOCUS-PASS (XGetInputFocus == embedded window)
+  - Ctrl+Space + pinyin injection via XTestFakeKeyEvent: no candidate window observed in this run.
+Limitation: this machine's Xlib/XTest client library exposes only XTestFakeKeyEvent (no real
+XTestKeyEvent/XTestCharEvent); fake events did not trigger the XIM/fcitx5 candidate flow here.
+The candidate-window integration path is therefore NOT proven in P0 and is deferred to P1
+(input-method integration must be implemented and retested there). Per docs/05 and project rules,
+this limitation is recorded, not papered over.
+
+## 4. Conclusion
+- 字体渲染链路（CJK 混排）PASS。
+- 嵌入客户端的输入焦点 PASS。
+- fcitx5 运行与 XIM 环境就绪，但候选窗自动触发未在本环境验证 -> P1 待完成项。

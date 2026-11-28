@@ -1,0 +1,15 @@
+# P0.1 basic-window selftest log
+# Date: 2026-11-28
+# Command: DISPLAY=:0 ./build/tools/x11-basic-window --selftest
+# Environment: Gentoo 2.18, X.Org X Server 1.21.1.26, Xlib 1.8.14, Intel UHD 730 (modesetting)
+
+connected: display=(default) screen=0
+window created: id=0x1000001
+window destroyed; event counts: expose=1 key=0 configure=0
+exit=0
+
+# Result: PASS
+# - window created and mapped on :0
+# - event pump received Expose event
+# - RAII cleanup destroyed window (verified: no residual client windows after exit)
+# - clean exit code 0

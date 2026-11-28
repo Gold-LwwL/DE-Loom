@@ -1,0 +1,52 @@
+# P0.7 事件与 Brain 原型 validation log
+# Date: 2026-11-28
+# Build: loom-platform (EventEnvelope / EventBus / EventStore SQLite / QuestionStore SQLite /
+#        ModelGateway libcurl) + tools/brain-prototype + ctest unit tests.
+
+## 1. Unit tests (ctest)
+event_bus ......... Passed  (publish/subscribe, dedup by event_id, published_count)
+event_store ....... Passed  (SQLite round-trip, schema_version/severity/时间戳, idempotent insert)
+=> 2/2 tests passed.
+
+## 2. Durable user question lifecycle (interactive console)
+$ printf 'patrol\nstatus\nask 是否配置模型网关？\nstatus\nquit\n' | ./build/tools/brain-prototype
+[event] type=patrol.started src=loom-brain payload=patrol tick: pending_questions=0
+[brain] patrol: pending_questions=0
+[brain] status: published=1 pending=0
+[brain] asked user question: 是否配置模型网关？
+[brain] status: published=2 pending=1
+
+Persistence check (sqlite):
+  events:    patrol-tick | patrol.started
+  questions: ('q-261289030350228', '是否配置模型网关？', 'pending', 'low')
+
+Restart recovery:
+$ printf 'status\nquit\n' | ./build/tools/brain-prototype
+[brain] status: published=0 pending=1      <-- recovered from SQLite after restart
+
+Answer lifecycle:
+$ printf 'answer q-261289030350228 是的，配置本地模型网关\nstatus\nquit\n' | ./build/tools/brain-prototype
+[brain] answered question: q-261289030350228
+[brain] status: published=0 pending=0
+DB: ('q-261289030350228', 'answered', '是的，配置本地模型网关')
+
+## 3. Model gateway (HTTP API)
+Implementation: tools/stub_model_api.py + ModelGateway(libcurl, POST JSON, 5s timeout,
+default DISABLED unless LOOM_MODEL_URL is set).
+
+Disabled path (default): "consult skipped: LOOM_MODEL_URL not set" -> system keeps running.
+Unreachable-model path (LOOM_MODEL_URL set, stub API not reachable in this sandbox):
+  "model gateway POST /api/generate failed: Timeout was reached" -> consult fails gracefully,
+  system keeps running. This demonstrates the required degradation (docs/03 §9: 模型不可用时系统仍能运行).
+Live model API was NOT configured by the user yet; the successful-response path remains a P1 item
+(gateway interface is reserved and ready: configure(base_url) + post_json(path, json)).
+
+## 4. Brain boundary (docs/03, docs/14)
+Brain prototype contains no shell execution and no command execution paths; it only publishes
+events (state_collector), persists state, manages durable questions, and proposes nothing beyond
+controlled events. No arbitrary command execution exists in code.
+
+## 5. Conclusion
+P0.7 acceptance points demonstrated: EventEnvelope defined; questions persisted and recovered
+across restart; status collector active; model unavailable does not break the system; model API
+interface reserved for later configuration. Full live consultation deferred to P1 per user config.

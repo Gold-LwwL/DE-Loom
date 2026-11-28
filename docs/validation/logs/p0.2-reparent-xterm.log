@@ -1,0 +1,34 @@
+# P0.2 reparent xterm validation log (final, C++ discoverer wrapper)
+# Date: 2026-11-28
+# Command: DISPLAY=:0 ./build/tools/reparent-test --launch xterm
+# Environment: Gentoo 2.18, X.Org X Server 1.21.1.26, Xlib 1.8.14, Intel UHD 730 (modesetting)
+# No window manager running on :0 (top-level clients are direct children of root)
+
+display=(default) screen=0
+host created: id=0x1600001
+launched xterm (pid=1600225)
+discovered 10 top-level windows after launch
+  win=0x400001 pid=0 name='' class=''
+  win=0xe0000c pid=1592611 name='xterm' class='xterm'
+  win=0xc0000c pid=1592592 name='login' class='login'
+  win=0xa0000c pid=1592610 name='xterm' class='xterm'
+  win=0x80000a pid=1592609 name='xclock' class='xclock'
+  win=0x140000c pid=1594647 name='xterm' class='xterm'
+  win=0x120000c pid=1594718 name='xterm' class='xterm'
+  win=0x180000c pid=1595055 name='xterm' class='xterm'
+  win=0x1600001 pid=0 name='' class=''
+  win=0x1c0000c pid=1600225 name='xterm' class='xterm'   <-- new xterm, matched by _NET_WM_PID
+target window: 0x1c0000c
+reparent attach: OK
+target parent after reparent: 0x1600001
+PASS: target is child of host
+detached
+exit=0
+
+# Result: PASS
+# Evidence: window tree change confirmed via XQueryTree after reparent:
+#   before: xterm 0x1c0000c parent = 0x3d1 (root)
+#   after : xterm 0x1c0000c parent = 0x1600001 (loom host container)
+# The xterm window is a true child of the host container, not a screenshot.
+# Resize: attach resizes the client to the host geometry (CWWidth|CWHeight).
+# Detach: moves back to root with the specified geometry.

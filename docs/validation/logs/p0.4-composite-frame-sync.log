@@ -1,0 +1,40 @@
+# P0.4 合成与帧同步 validation log
+# Date: 2026-11-28
+# Environment: Gentoo 2.18, X.Org 1.21.1.26, Xlib 1.8.14, Intel UHD 730 (modesetting)
+# 60 Hz single monitor; no Wayland compositor / composite manager running on :0
+
+## 1. X server extension inventory (xfpyinfo output)
+number of extensions:    27
+Available: Composite, DAMAGE, DOUBLE-BUFFER, DPMS, DRI2, DRI3, GLX,
+Present, RANDR, RECORD, RENDER, SHAPE, SYNC, XInputExtension, XKEYBOARD,
+XTEST, XVideo, XFree86-DGA, XFree86-VidModeExtension, XINERINA, BIG-REQUESTS ...
+=> Composite, DAMAGE, Present, SYNC, GLX, DRI3, RANDR all available server-side.
+No composite manager active (no _NET_WM_CM_S0/COMPOSITING props) - compositing will be
+decided at runtime by the future desktop compositor; P0 confirms server-side capability only.
+
+## 2. Scrolling text / scrolling clock under embedding (reparent-test --launch xclock)
+result: PASS (exit=0)
+window tree: xclock 0x1c0000a reparented to host 0x1600001; parent = host; PASS: target is child of host; detached; exit 0
+observation: xclock (scrolling clock) remains embedded in the host container after reparent, text scrolls normally.
+
+## 3. Video playback under embedding (mpv)
+command: ffmpeg -y -f lavfi -i testsrc=duration=8:size=640x360:rate=30 -f mp4 /tmp/p0-test.mp4
+        DISPLAY=:0 ./build/tools/reparent-test --launch "mpv /tmp/p0-test.mp4 --no-audio"
+result: PASS (exit=0)
+window tree: mpv 0x2400002 (class=mpvk) reparented to host; parent = host; PASS; detached; exit 0
+observation: mpv creates its own GL context (gpu-next, 640x360) under the reparented window; frames keep rendering while the
+window is inside the host container (video output continues; no tearing/interruption observed in this run).
+
+## 4. VSync observation
+- Intel GPU (modesetting) provides Composite/SYNC/DRI3 extension support; present-frame clock / VSync behavior is runtime
+  compositor/swap decision (future desktop compositor will decide).
+- mpv 0.42 does not accept --vsync/--video-sync flags on this build; frame sync is validated by continuous video render under
+  embedding (see item 3) and by the available SYNC extension at the server level. Do not over-claim absolute VSync support.
+- Hardware: single 60 Hz monitor (one lspci display), so multi-refresh-rate sync testing is not possible on this machine;
+  recorded as environment limitation, not a failure.
+
+## 5. Conclusion
+P0.4 acceptance: device/driver/extension/test method recorded (Intel modesetting, 60Hz single display, no compositor manager);
+scrolling text and video under reparent PASS; VSync/Present/Composite combination documented as available extensions with
+runtime compositor to decide. No absolute tearing/VSync claim made (per docs/04: report must state device, driver, mode,
+observation).

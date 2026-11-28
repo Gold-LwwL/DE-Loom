@@ -1,0 +1,19 @@
+# P0.5 多屏 validation log
+# Date: 2026-11-28
+# Environment: Gentoo 2.18, X.Org 1.21.1.26, RandR 1.5.5, Intel UHD 730 (modesetting)
+
+## RandR query (DISPLAY=:0 xrandr --query)
+Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384
+HDMI-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 476mm x 268mm
+   1920x1080     60.00*+  50.00    59.94
+   1680x1050     59.88
+   ... (single output)
+
+## Findings
+- Exactly one connected output (HDMI-1), primary, 1920x1080 @ 60.00 Hz.
+- One screen, one GPU (Intel UHD 730). No second monitor / second output available.
+- RandR extension present (1.5.5) and query works.
+- Hotplug / multi-DPI / multi-refresh-rate cannot be tested on this machine (single output).
+  Recorded as environment limitation per docs/04 (do not claim untested capabilities).
+- 一主多从 prototype code is deferred until a second output is available; the RandR detection path
+  (XRRGetScreenResourcesCurrent / XRRGetOutputInfo) is confirmed available at the protocol level.

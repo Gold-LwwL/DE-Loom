@@ -1,0 +1,36 @@
+# P0.3 复杂应用兼容 validation log
+# Date: 2026-11-28
+# Command: reparent-test --launch emacs|mpv; video source via ffmpeg
+# Environment: Gentoo 2.18, X.Org 1.21.1.26, Intel UHD 730 (modesetting), no WM on :0
+
+## Emacs（复杂文本应用：菜单/弹窗/override-redirect）
+command: DISPLAY=:0 ./build/tools/reparent-test --launch emacs
+result: PASS (exit=0)
+window evidence (after reparent):
+  emacs client frame window 0x2000001 pid=1601284 name=emacs
+  emacs main window       0x2000140 pid=1601284 name=emacs class=emacs  (depth=32 ARGB visual)
+  override-redirect helper windows 0x2000015 / 0x200014d (discovered and contained under host)
+window tree: reparent attach OK; target parent = host 0x1600001; PASS: target is child of host; detached; exit 0
+note: Emacs uses override-redirect auxiliary windows; they are discovered as top-level and reparented without issue.
+
+## mpv（OpenGL 视频应用：GPU 上下文/视频输出）
+command: ffmpeg -y -f lavfi -i testsrc=duration=8:size=640x360:rate=30 -f mp4 /tmp/p0-test.mp4
+        DISPLAY=:0 ./build/tools/reparent-test --launch "mpv /tmp/p0-test.mp4 --no-audio"
+result: PASS (exit=0)
+window evidence:
+  mpv main window 0x2400002 pid=1601590 name=mpvk class=mpvk
+  mpv auxiliary window 0x2200001 (discovered)
+video playback observed: mpv renders frames (VO/V bars advance), GL context created under mpvk (gpu-next).
+reparent attach OK; target parent = host; PASS: target is child of host; detached; exit 0
+note: video output and frame rendering continue while the window is reparented into the host container.
+
+## Compatibility matrix (P0.3 acceptance)
+| App | Reparent | Menu/dialog/override | OpenGL/Video | Result |
+|-----|----------|----------------------|--------------|--------|
+| xterm | PASS (P0.2) | native, no WM | none | PASS |
+| Emacs | PASS | PASS (override-redirect windows handled) | none | PASS |
+| mpv | PASS | CLI | PASS (GPU context + video output) | PASS |
+| GIMP / LibreOffice / Firefox | not installed on this machine | N/A | N/A | 未安装，待后续环境补测 |
+
+Open items for later (per docs/05 risk rules: no fake success):
+- GIMP/LibreOffice/Firefox matrix cells remain "not installed" - do not infer compatibility from xterm/emacs/mpv success.
