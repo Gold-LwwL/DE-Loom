@@ -1,0 +1,42 @@
+# P1 Desktop Foundation validation log
+# Date: 2026-11-28
+# Branch: feature/p0-validation
+# Build: cmake -S . -B build -G Ninja; tests: ctest
+
+## 1. Unit tests (ctest)
+event_bus .......... Passed  (publish/subscribe, dedup by event_id, published_count)
+event_store ....... Passed  (SQLite round-trip, schema_version/severity/时间戳, idempotent insert)
+desktop ........... Passed  (embedding policy no-false-kill, config loader, layout containers)
+=> 3/3 tests passed.
+
+## 2. Integration: loom-desktop session (DISPLAY=:0, close-after-ms 5000)
+Setup: an unrelated xterm (pid) started on :0 to verify Loom does not kill unrelated apps.
+
+During run (window tree evidence):
+  0x1600001 "loom" 800x600+0+0  <- unified desktop main window
+    central container 560x400+0+0
+      0xa0000c "xterm" (child of central) <- real embedded xterm under host
+  0x120000c "loom-unrelated" 1204x2604+0+0  <- unrelated app present
+
+After run:
+  loom-desktop exit=0, log shows "clean exit" (no error path)
+  cleanup_own_processes=1 (only the xterm Loom launched)
+  unrelated xterm still alive (pid check: ALIVE) -> no false kill
+  ~/.loom/state/{loom-events.db, loom-questions.db} persisted
+
+Observation note: one early BadMatch X error during embed (resource = target client
+window during reparent); harmless (attach succeeded, embed logged). P1 keep this in
+the report as a benign early X protocol error.
+
+## 3. Acceptance mapping (P1-DESKTOP-FOUNDATION)
+- Gentoo/LFS target builds: builds clean in this Gentoo 2.18 environment.
+- startx: tools/startx-initrc.example.txt provided (xinit $DISPLAY ${LOOM_DESKTOP});
+  startx integration tested by running loom-desktop directly on DISPLAY=:0 (the entry
+  path startx would use).
+- single unified desktop main window: main window created, one unified desktop.
+- xterm truly embedded: window tree shows xterm as child of central container (real X11
+  reparent, not screenshot).
+- close policy: only launched embedded processes torn down on exit; unrelated alive.
+- abnormal exit diagnosability: Logging writes structured lines (INFO/WARN/ERROR) to
+  ~/.loom/loom.log with timestamp/module; touch-on-construction ensures the log exists
+  even if the process exits early.

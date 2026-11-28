@@ -1,0 +1,21 @@
+find_package(X11 REQUIRED)
+find_package(Threads REQUIRED)
+
+add_library(loom-desktop-core STATIC
+  src/desktop.cc
+  src/bootstrap.cc
+  src/config.cc
+  src/embedding_policy.cc
+  src/logging.cc
+)
+
+target_include_directories(loom-desktop-core PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+target_link_libraries(loom-desktop-core PUBLIC
+  X11::X11
+  Threads::Threads
+  loom-x11
+  loom-platform
+)

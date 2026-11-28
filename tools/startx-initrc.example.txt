@@ -1,0 +1,18 @@
+# Loom startx integration template (P1).
+#
+# First phase supports startx (no display manager, no systemd).
+# To start Loom via startx, copy this file to ~/.xinitrc (or append its
+# content) and run `startx` from the console.
+#
+# The Loom desktop binary is built at:
+#   <build>/tools/loom-desktop
+# Adjust LOOM_DESKTOP below if the build directory differs.
+
+LOOM_DESKTOP="${HOME}/loom-build/tools/loom-desktop"
+
+# Optional environment overrides (also settable in ~/.loom/config)
+# LOOM_DISPLAY=loom
+# LOOM_LOG_DIR="${HOME}/.loom"
+# LOOM_LOG_LEVEL=info
+
+xinit $DISPLAY "${LOOM_DESKTOP}"
