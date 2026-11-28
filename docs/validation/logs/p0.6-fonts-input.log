@@ -16,15 +16,35 @@ result: PASS - PNG image data, 570 x 52, 8-bit/color RGB, non-interlaced (9606 b
 
 ## 3. Input method environment and embedding focus
 fcitx5 started on DISPLAY=:0 with XMODIFIERS=@im=fcitx; XIM server addon loaded, classicui created.
+
+Window-tree evidence around the Ctrl+Space injection (standalone probe, /tmp/xim_dbg):
+  before: 0x1600002 ovr=1 viewable=0 1x1+0+0 name="Fcitx5 Input Window"
+          (plus 0x1600000/0x1600001/0x1600006 unnamed 1x1 helper windows)
+  injected Ctrl+Space (XTestFakeKeyEvent)
+  after : identical window list -- 15 children, no new override-redirect window
+Interpretation:
+  - fcitx5 IS present and has created its X-level override-redirect input window
+    ("Fcitx5 Input Window"), so the XIM server side is up on :0.
+  - The candidate list window did NOT appear. Root cause: XTestFakeKeyEvent injects
+    *fake* events that bypass the X server input pipeline, so the XIM client in the
+    embedded xterm never consumes them. Real key events are required to drive an XIM.
+  - Consequence: the IME candidate-window integration path is NOT proven in P0.
+    It must be implemented and retested in P1 using real input events
+    (XInput2 event injection or physical input), not by fake-event injection.
+    The embedded-client input focus itself is already verified PASS (FOCUS-PASS).
+
 Embedded-xterm test (tools/xintest):
   - reparent xterm into Loom host: attach OK
   - XSetInputFocus to embedded client: FOCUS-PASS (XGetInputFocus == embedded window)
-  - Ctrl+Space + pinyin injection via XTestFakeKeyEvent: no candidate window observed in this run.
+  - Ctrl+Space + pinyin injection via XTestFakeKeyEvent: no candidate window observed (see above).
 Limitation: this machine's Xlib/XTest client library exposes only XTestFakeKeyEvent (no real
-XTestKeyEvent/XTestCharEvent); fake events did not trigger the XIM/fcitx5 candidate flow here.
-The candidate-window integration path is therefore NOT proven in P0 and is deferred to P1
-(input-method integration must be implemented and retested there). Per docs/05 and project rules,
-this limitation is recorded, not papered over.
+XTestKeyEvent/XTestCharEvent). Per docs/05 and project rules, this limitation is recorded,
+not papered over.
+
+Side note: the probe run ended with
+  "xterm: fatal IO error 11 (Resource temporarily unavailable) or KillClient on X server :0"
+which is the probe's own xterm child being torn down with the probe process; it does not
+affect the recorded findings.
 
 ## 4. Conclusion
 - 字体渲染链路（CJK 混排）PASS。

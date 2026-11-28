@@ -69,9 +69,10 @@ Branch: feature/p0-validation
 
 ## 6. 已知限制（P0 内未完成）
 
-1. **输入法候选窗（P0.6）**：本机 Xlib/XTest 客户端库只暴露 `XTestFakeKeyEvent`（无真实
-   `XTestKeyEvent/XTestCharEvent`），fake 事件未能触发 XIM/fcitx5 候选窗；fcitx5 运行与 XIM 环境
-   已就绪，嵌入客户端焦点 PASS。候选窗集成必须在 P1 完整实现并实测，P0 不伪装成功。
+1. **输入法候选窗（P0.6）**：fcitx5 在 :0 上已就绪（窗口树中可见 "Fcitx5 Input Window"
+   override-redirect 窗口），嵌入客户端焦点 PASS；但本机 Xlib/XTest 客户端库只暴露
+   `XTestFakeKeyEvent`，fake 事件绕过 X server 输入管线，XIM 客户端不消费，候选窗未出现。
+   P1 必须以真实输入事件（XInput2 注入或物理输入）实现并实测候选窗集成，P0 不伪装成功。
 2. **复杂应用兼容（P0.3）**：GIMP/LibreOffice/Firefox 未安装且本机无 sudo，矩阵中标记"未安装"，
    不得由 xterm/Emacs/mpv 的成功推断其兼容性。
 3. **VSync/帧同步（P0.4）**：Composite/DAMAGE/Present/SYNC/GLX/DRI3 扩展均在，滚动与视频嵌入
