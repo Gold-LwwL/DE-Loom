@@ -80,6 +80,7 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
 
     LoomDesktop desktop(config, &logging);
     desktop.create_layout();
+    desktop.init_graphics();
     desktop.embed_xterm();
 
     bool closed = desktop.pump_until_close(close_after_ms);
@@ -87,6 +88,9 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
     // Safe teardown: terminate only processes Loom launched itself.
     int cleaned = desktop.embedding_policy().cleanup_own();
     logging.info("shutdown: cleaned_own_processes=" + std::to_string(cleaned));
+    if (closed) {
+      logging.info("frame stats: " + std::string(desktop.frame_stats_summary()));
+    }
     events.close();
     questions.close();
     logging.info("clean exit" + std::string(closed ? "" : " (error)"));

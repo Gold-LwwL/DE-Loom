@@ -7,6 +7,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,17 +24,16 @@ namespace {
 constexpr const char* kLayoutNames[5] = {"header", "navigation", "central",
                                           "context", "timeline"};
 
-// Layout geometry relative to the main window (P1 structural layout; P2
-// implements layout algorithms).
-constexpr const int kHeaderY = 0;
-constexpr const int kHeaderH = 30;
-constexpr const int kNavH = 100;
-constexpr const int kCentralTop = 30;
-constexpr const int kCentralH = 400;
-constexpr const int kContextY = 430;
-constexpr const int kContextH = 100;
-constexpr const int kTimelineY = 530;
-constexpr const int kTimelineH = 200;
+// Monitor scan period (seconds).
+constexpr int kMonitorScanIntervalSeconds = 3;
+
+// Renders one frame when the event loop is idle, so background monitor work
+// never blocks UI painting.
+void render_if_idle(graphics::Renderer& renderer, int timeout_ms) {
+  if (!renderer.render_frame()) {
+    return;
+  }
+}
 
 }  // namespace
 
@@ -43,7 +43,12 @@ LoomDesktop::LoomDesktop(const DesktopConfig& config, Logging* logger)
   logger_ = logger;
 }
 
-LoomDesktop::~LoomDesktop() = default;
+LoomDesktop::~LoomDesktop() {
+  monitor_running_ = false;
+  if (monitor_thread_.joinable()) {
+    monitor_thread_.join();
+  }
+}
 
 void LoomDesktop::create_layout() {
   Display* dpy = display_.display();
@@ -53,49 +58,46 @@ void LoomDesktop::create_layout() {
   // for the whole desktop lifetime so it is never destroyed mid-desktop.
   main_window_ = std::make_unique<loom::x11::BasicWindow>(display_, 800, 600, title_);
   main_window_id_ = main_window_->window_id();
-  layout_[2].window = main_window_id_;
-  layout_[2].name = "central";
 
-  // Basic structural containers with relative geometry to the main window.
-  create_container(layout_[0]);  // header
-  create_container(layout_[1]);  // navigation
-  create_container(layout_[2]);  // central viewport/host
-  create_container(layout_[3]);  // context/inspector
-  create_container(layout_[4]);  // timeline
+  // P2 layout engine: structural layout computed from window size.
+  layout_engine_ = graphics::LayoutEngine::default_profile();
+  layout_engine_.resize(800, 600);
+
+  for (int i = 0; i < 5; ++i) {
+    const graphics::RegionRect rect = layout_engine_.rects()[i];
+    if (!rect.visible) {
+      continue;
+    }
+    LayoutContainer container;
+    container.name = kLayoutNames[i];
+    XSetWindowAttributes attrs = {};
+    attrs.event_mask = ExposureMask;
+    container.window = XCreateWindow(
+        dpy, main_window_id_, rect.x, rect.y, rect.w, rect.h, 0,
+        CopyFromParent, InputOutput, CopyFromParent, CWEventMask, &attrs);
+    if (container.window == None) {
+      std::fprintf(stderr, "loom-desktop: container %s create failed\n",
+                    kLayoutNames[i]);
+      continue;
+    }
+    // Map the region container so its content is visible and capturable.
+    XMapWindow(dpy, container.window);
+    layout_[i] = container;
+    if (logger_) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "container created: %s %dx%d+%d+%d",
+                    kLayoutNames[i], rect.w, rect.h, rect.x, rect.y);
+      logger_->info(line);
+    }
+  }
 
   if (logger_) {
     logger_->info("loom desktop main window + layout containers created");
   }
 }
 
-void LoomDesktop::create_container(LayoutContainer& target) {
-  Display* dpy = display_.display();
-  int screen = display_.screen();
-  Window main = main_window_id_;
-
-  int x = 0, y = 0, w = 0, h = 0;
-  if (target.name == "header")      { x = 0;     y = 0;     w = 120; h = 30; }
-  else if (target.name == "navigation") { x = 0;     y = 30;   w = 160; h = 100; }
-  else if (target.name == "central")     { x = 160;  y = 30;   w = 560; h = 400; }
-  else if (target.name == "context")    { x = 720;  y = 30;   w = 280; h = 100; }
-  else                                { x = 160;  y = 430;  w = 640; h = 200; }  // timeline
-
-  XSetWindowAttributes attrs = {};
-  attrs.background_pixel = BlackPixel(dpy, screen);
-  attrs.event_mask = SubstructureNotifyMask | ExposureMask;
-  attrs.override_redirect = False;
-
-  target.window = XCreateWindow(dpy, main, x, y, w, h, 0, CopyFromParent,
-                                InputOutput, CopyFromParent,
-                                CWEventMask | CWBackPixel | CWOverrideRedirect, &attrs);
-  target.visible = true;
-  if (logger_) {
-    char line[160];
-    std::snprintf(line, sizeof(line), "container created: %s %dx%d+%d+%d",
-                  target.name.c_str(), w, h, x, y);
-    logger_->info(line);
-  }
-}
+// Indices of the central container among the five layout slots.
+constexpr int kCentralIndex = 2;
 
 void LoomDesktop::embed_xterm(bool force) {
   if (!force) {
@@ -134,7 +136,7 @@ void LoomDesktop::embed_xterm(bool force) {
   }
 
   loom::x11::ReparentEngine reparent(display_);
-  bool ok = reparent.attach(layout_[2].window, target);
+  bool ok = reparent.attach(layout_[kCentralIndex].window, target);
   if (!ok) {
     if (logger_) {
       logger_->warn("reparent xterm into central container failed");
@@ -156,6 +158,70 @@ void LoomDesktop::embed_xterm(bool force) {
   }
 }
 
+void LoomDesktop::init_graphics() {
+  // Display role (master/slave display model, docs/04).
+  const char* role_env = std::getenv("LOOM_ROLE");
+  if (role_env != nullptr && role_env[0] != '\0') {
+    if (role_env[0] == 'm' || role_env[0] == 'M') {
+      roles_.set_role(graphics::DisplayRole::Master);
+    } else {
+      roles_.set_role(graphics::DisplayRole::Slave);
+    }
+    if (logger_) {
+      logger_->info(std::string("display role set to ") +
+                    (roles_.is_master() ? "master" : "slave"));
+    }
+  }
+
+  // Bind the renderer to layout engine and region windows.
+  std::vector<graphics::RegionWindow> regions;
+  for (int i = 0; i < 5; ++i) {
+    graphics::RegionWindow region;
+    region.name = kLayoutNames[i];
+    region.window = layout_[i].window;
+    regions.push_back(region);
+  }
+  renderer_.init(display_, &layout_engine_, &frame_stats_, regions);
+  monitors_.init(display_);
+
+  // Initial monitor scan + background scan thread (non-blocking).
+  graphics::Monitors::ScanResult scan_result = monitors_.scan();
+  if (logger_) {
+    for (const auto& info : scan_result.outputs) {
+      char line[128];
+      std::snprintf(line, sizeof(line), "display output: %s %dx%d+%d+%d hz=%d primary=%d",
+                    info.name.c_str(), info.w, info.h, info.x, info.y,
+                    info.refresh_hz, info.primary ? 1 : 0);
+      logger_->info(line);
+    }
+  }
+  monitor_running_ = true;
+  monitor_thread_ = std::thread([this]() {
+    while (monitor_running_) {
+      graphics::Monitors::ScanResult result = monitors_.scan();
+      for (const auto& name : result.added) {
+        if (logger_) {
+          logger_->warn("display output added: " + name);
+        }
+      }
+      for (const auto& name : result.removed) {
+        if (logger_) {
+          logger_->warn("display output removed: " + name);
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(kMonitorScanIntervalSeconds));
+    }
+  });
+
+  if (logger_) {
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "graphics ready: font/renderer/monitor-role loaded, regions=%zu",
+                  regions.size());
+    logger_->info(line);
+  }
+}
+
 bool LoomDesktop::pump_until_close(int timeout_ms) {
   Display* dpy = display_.display();
   Atom delete_atom = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
@@ -171,6 +237,11 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
     XEvent event;
     XSync(dpy, False);
     if (XPending(dpy) == 0) {
+      // Idle: paint one frame (background rendering does not block events).
+      if (logger_ && frame_stats_.frames() > 0) {
+        std::printf("[loom] frame render:\n%s", frame_stats_.summary().c_str());
+      }
+      render_if_idle(renderer_, timeout_ms);
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }

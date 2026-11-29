@@ -18,4 +18,5 @@ target_link_libraries(loom-desktop-core PUBLIC
   Threads::Threads
   loom-x11
   loom-platform
+  loom-graphics
 )

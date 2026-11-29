@@ -1,0 +1,1 @@
+frames=147 avg_frame=180us fps~=92.59 dropped~=0
