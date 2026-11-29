@@ -1,0 +1,27 @@
+# P4 Object and Resource Model validation log
+# Date: 2026-11-30
+# Environment: Gentoo 2.18, toolchain built; object store = SQLite WAL-equivalent single-writer, discovery read-only
+
+## 1) unit tests (ctest 7/7)
+event_bus / event_store / desktop / graphics / task_state_machine / interaction / object: 7/7 passed
+
+## 2) CLI smoke (loom-objects)
+--- scan ---
+scan /tmp/loom-p4-test: objects=7 dirs=3 errors=1 notes=0
+  error: /tmp/loom-p4-test/perm (open failed: Permission denied)
+--- create-box / add-member / boxes ---
+created box box-a
+added obj-28-48679 path=/tmp/loom-p4-test/a.txt size=6 to box box-a
+box box-a members: 1
+  obj-28-48679 path=/tmp/loom-p4-test/a.txt size=6
+--- search / notes ---
+obj-28-48680
+no scan notes
+
+## 3) key acceptance evidence
+- discovery records permission-denied for unreadable dir (visible, not silently skipped): error in scan output
+- Box membership: same object id added to box-a only (multi-box tested in ctest test_object)
+- symlink handled as symlink type, not followed: ctest test_object checks has_link and types
+- rename identity: ctest test_object renames a.txt -> a2.txt and verifies same id preserved
+- source files not rewritten: ctest test_object verifies b.sh content unchanged after scan/rename
+- no move/copy on Box membership: ctest test_object checks source file still exists after add-member
