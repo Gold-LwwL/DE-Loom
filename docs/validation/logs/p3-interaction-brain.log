@@ -1,0 +1,33 @@
+# P3 Interaction and Brain validation log
+# Date: 2026-11-29
+# Build: cmake + ninja; tests: ctest (6/6)
+
+## 1) ctest
+event_bus / event_store / desktop / graphics / task_state_machine / interaction: 6/6 passed
+
+## 2) Brain CLI flow (request -> propose task)
+request: status=proposed task_id=task-1 question_id= detail=rule-first: business command with targets -> propose task
+
+## 3) unknown request -> durable user question
+request: status=asked task_id= question_id=q-342512278 detail=rule-first: ambiguous request -> user question required
+
+## 4) answer question -> flow continues (new task proposal)
+answer: OK
+
+## 5) status
+task task-1 state=draft progress=0 desc=open task t1
+task task-2 state=draft progress=0 desc=open task t2
+pending questions: 0
+
+## 6) patrol
+patrol: inspected=2 stale=0 expired=0 notes=0
+
+## 7) restart recovery (separate process reads persisted state)
+recover: active_tasks=2 recovery_required=0 pending_questions=0
+
+## 8) model consultation with gateway unavailable (sandbox TCP limitation)
+loom-platform: model gateway POST /api/generate failed: Timeout was reached
+consult: skipped/unavailable (model not configured or unreachable)
+
+## 9) input method environment (from loom.log)
+2026-11-29T13:34:05 [INFO] [loom-boot] input method: fcitx5 present; XMODIFIERS/GTK_IM_MODULE/QT_IM_MODULE prepared

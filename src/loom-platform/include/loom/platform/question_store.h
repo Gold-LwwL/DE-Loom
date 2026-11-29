@@ -46,6 +46,9 @@ class QuestionStore {
   // Records an answer and sets status to answered; returns false on error.
   bool answer(const std::string& question_id, const std::string& answer);
 
+  // Marks a pending question as expired (used by Patrol); returns false on error.
+  bool expire_question(const std::string& question_id);
+
  private:
   // Closes the database handle; caller must hold mutex_.
   void close_locked();

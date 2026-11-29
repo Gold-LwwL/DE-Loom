@@ -1,5 +1,7 @@
 #include "loom/desktop/bootstrap.h"
 
+#include "loom/desktop/input_method.h"
+
 #include <X11/Xutil.h>
 
 #include <filesystem>
@@ -42,6 +44,10 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
   if (!loader.load()) {
     logging.error("config load failed: " + config.config_file);
   }
+
+  // Input method environment (Fcitx5) preparation for launched apps.
+  const InputMethodStatus im = InputMethod::prepare_environment();
+  logging.info("input method: " + im.summary);
 
   // SQLite stores (events + questions). Failure is fatal per P1 acceptance
   // (persistence must exist for diagnostics/recovery).

@@ -189,4 +189,25 @@ bool QuestionStore::answer(const std::string& question_id, const std::string& an
   return true;
 }
 
+bool QuestionStore::expire_question(const std::string& question_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr) {
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "UPDATE loom_questions SET status = 'expired' "
+      "WHERE question_id = ?1 AND status = 'pending';";
+  int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
+  if (rc != SQLITE_OK) {
+    std::fprintf(stderr, "loom-platform: expire_question prepare failed: %s\n",
+                 sqlite3_errmsg(db_));
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, question_id.c_str(), -1, SQLITE_TRANSIENT);
+  rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE;
+}
+
 }  // namespace loom::platform

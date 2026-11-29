@@ -1,0 +1,61 @@
+#pragma once
+
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "loom/task/task.h"
+
+struct sqlite3;
+
+namespace loom::task {
+
+// Optional event sink: (event_type, payload).
+using EventSink = std::function<void(const std::string&, const std::string&)>;
+
+// Minimal SQLite-backed Task Engine (docs/09): persistent tasks with legal
+// state-machine transitions, history, and event emission for task lifecycle.
+// Brain only creates proposals (Draft/Blocked); execution is not part of this store.
+class TaskStore {
+ public:
+  TaskStore() = default;
+  ~TaskStore();
+
+  TaskStore(const TaskStore&) = delete;
+  TaskStore& operator=(const TaskStore&) = delete;
+
+  bool open(const std::string& path);
+  void close();
+
+  void set_event_sink(EventSink sink) { sink_ = std::move(sink); }
+
+  // Creates a task in Draft state; emits task.created event.
+  // Returns the assigned task id, or an empty string on failure.
+  std::string create_task(const Task& task, const std::string& actor);
+
+  // Moves a task to a new state if the transition is legal; records history.
+  bool transition_task(const std::string& task_id, TaskState from, TaskState to,
+                       const std::string& reason, const std::string& actor);
+
+  bool load_task(const std::string& task_id, Task& out);
+
+  // Loads all tasks; used by recovery/reconciliation.
+  std::vector<Task> load_all();
+
+  // Persistence of the next free task id (lexicographic sequence).
+  std::string next_task_id();
+
+ private:
+  void emit_event(const std::string& event_type, const std::string& payload);
+  // Closes the database handle; caller must hold mutex_.
+  void close_locked();
+  // Computes the next task id; caller must hold mutex_.
+  std::string next_task_id_locked();
+
+  sqlite3* db_ = nullptr;
+  EventSink sink_;
+  std::mutex mutex_;
+};
+
+}  // namespace loom::task

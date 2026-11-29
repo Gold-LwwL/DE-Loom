@@ -6,6 +6,7 @@ add_library(loom-desktop-core STATIC
   src/bootstrap.cc
   src/config.cc
   src/embedding_policy.cc
+  src/input_method.cc
   src/logging.cc
 )
 
