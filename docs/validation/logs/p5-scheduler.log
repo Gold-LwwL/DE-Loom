@@ -1,0 +1,38 @@
+# P5 scheduler validation log
+# Date: 2026-11-30
+
+## unit tests (ctest 8/8)
+Test project /media/DE-loom/Loom/build
+    Start 1: event_bus
+1/8 Test #1: event_bus ........................   Passed    0.00 sec
+    Start 2: event_store
+2/8 Test #2: event_store ......................   Passed    0.00 sec
+    Start 3: desktop
+3/8 Test #3: desktop ..........................   Passed    0.07 sec
+    Start 4: graphics
+4/8 Test #4: graphics .........................   Passed    0.00 sec
+    Start 5: task_state_machine
+5/8 Test #5: task_state_machine ...............   Passed    0.00 sec
+    Start 6: interaction
+6/8 Test #6: interaction ......................   Passed    0.00 sec
+    Start 7: object
+7/8 Test #7: object ...........................   Passed    0.00 sec
+    Start 8: scheduler
+8/8 Test #8: scheduler ........................   Passed    0.15 sec
+
+100% tests passed, 0 tests failed out of 8
+
+Total Test time (real) =   0.24 sec
+
+## scheduler test detail
+test_workflow_validation: PASS
+parallel/deps: completed=3 failed=0 remaining=0 peak=2 budget=2
+test_parallel_and_dependencies: PASS
+persist/recovery: completed=1 recovery_required=1
+test_state_persistence_and_recovery: PASS
+timeline live=5 history=4 gpu available=1 driver=i915
+test_timeline_and_gpu: PASS
+
+## CLI smoke
+--- gpu probe ---
+gpu available=1 driver=i915 name=DRIVER=i915

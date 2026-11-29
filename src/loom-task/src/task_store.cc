@@ -107,18 +107,26 @@ std::string TaskStore::next_task_id_locked() {
   if (db_ == nullptr) {
     return "task-1";
   }
+  // Scan for the largest "task-<number>" suffix so legacy/free-form ids never
+  // shadow the sequence.
   sqlite3_stmt* stmt = nullptr;
-  const char* sql = "SELECT MAX(task_id) FROM loom_tasks;";
+  const char* sql = "SELECT task_id FROM loom_tasks;";
   if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
     return "task-1";
   }
   long next = 1;
-  if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_text(stmt, 0) != nullptr) {
-    const std::string max_id =
-        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-    const size_t dash = max_id.rfind('-');
-    if (dash != std::string::npos) {
-      const long n = std::strtol(max_id.c_str() + dash + 1, nullptr, 10);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const unsigned char* text = sqlite3_column_text(stmt, 0);
+    if (text == nullptr) {
+      continue;
+    }
+    const std::string id = reinterpret_cast<const char*>(text);
+    const std::string prefix = "task-";
+    if (id.rfind(prefix, 0) != 0) {
+      continue;
+    }
+    const long n = std::strtol(id.c_str() + prefix.size(), nullptr, 10);
+    if (n >= next) {
       next = n + 1;
     }
   }
@@ -128,7 +136,26 @@ std::string TaskStore::next_task_id_locked() {
 
 std::string TaskStore::next_task_id() {
   std::lock_guard<std::mutex> lock(mutex_);
-  return next_task_id_locked();
+  if (db_ == nullptr) {
+    return "task-1";
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "SELECT task_id FROM loom_tasks;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return "task-1";
+  }
+  long next = 1;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const unsigned char* text = sqlite3_column_text(stmt, 0);
+    if (text == nullptr) continue;
+    const std::string id = reinterpret_cast<const char*>(text);
+    const std::string prefix = "task-";
+    if (id.rfind(prefix, 0) != 0) continue;
+    const long n = std::strtol(id.c_str() + prefix.size(), nullptr, 10);
+    if (n >= next) next = n + 1;
+  }
+  sqlite3_finalize(stmt);
+  return "task-" + std::to_string(next);
 }
 
 std::string TaskStore::create_task(const Task& task, const std::string& actor) {

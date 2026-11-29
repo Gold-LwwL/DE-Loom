@@ -101,7 +101,7 @@ bool EventStore::add_event(const EventEnvelope& event) {
   return true;
 }
 
-int EventStore::load_events(int n, std::vector<EventEnvelope>& out) {
+int EventStore::load_events(int n, std::vector<EventEnvelope>& out) const {
   if (db_ == nullptr) {
     return 0;
   }

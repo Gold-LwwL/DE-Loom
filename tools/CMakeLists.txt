@@ -8,6 +8,9 @@ add_executable(loom-desktop loom_desktop.cc)
 add_executable(loom-render loom_render.cc)
 add_executable(loom-brain loom-brain.cc)
 add_executable(loom-objects loom_objects.cc)
+add_executable(loom-schedule-cli loom_schedule.cc)
+
+target_link_libraries(loom-schedule-cli PRIVATE loom-schedule)
 
 target_include_directories(x11-basic-window PRIVATE loom-x11)
 target_include_directories(reparent-test PRIVATE loom-x11)

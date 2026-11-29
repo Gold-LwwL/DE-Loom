@@ -75,7 +75,7 @@ int test_brain_flow() {
 
   bool ok = true;
 
-  // 1) Known command -> task proposal.
+  // 1) Known command -> task proposal (Brain proposes; it does not execute).
   const auto r1 = brain.submit_request("open task t1");
   bool found_task = false;
   for (const auto& t : tasks.load_all()) {

@@ -33,7 +33,7 @@ class EventStore {
   bool add_event(const EventEnvelope& event);
 
   // Loads the most recent n events (for recovery / patrol); returns count.
-  int load_events(int n, std::vector<EventEnvelope>& out);
+  int load_events(int n, std::vector<EventEnvelope>& out) const;
 
  private:
   sqlite3* db_ = nullptr;
