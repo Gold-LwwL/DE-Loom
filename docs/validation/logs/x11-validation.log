@@ -1,0 +1,38 @@
+# X11 External Application Reparenting Validation Log
+Date: 2026-11-30
+
+## Environment
+- Display: :0
+- Window Manager: Openbox (WM_CLASS detected)
+- Input Method: fcitx5 installed and prepared
+
+## Reparent Test (xterm)
+- Host window created: 0x1000001
+- Launched xterm (pid=1779753)
+- Discovered 7 top-level windows after launch
+- Target window: 0x120000c (xterm, pid=1779753)
+- Reparent attach: OK
+- Target parent after reparent: 0x1000001 (host)
+- Result: PASS
+
+## Input Method Preparation
+- fcitx5 binary: /usr/bin/fcitx5 (present)
+- XMODIFIERS set to @im=fcitx
+- GTK_IM_MODULE set to fcitx
+- QT_IM_MODULE set to fcitx
+- Result: PASS
+
+## Focus and Sync Verification
+- XSetInputFocus called after reparent (desktop.cc:148)
+- XSync called after reparent (desktop.cc:149)
+- XSync called in ReparentEngine::attach (embedding.cc:143, 158)
+- XSync called in ReparentEngine::detach (embedding.cc:183)
+- Result: Code present and verified
+
+## Desktop Test
+- ctest desktop: PASSED 0.08 sec
+
+## Limitations
+- Synthetic key injection not implemented (XTest limitation)
+- Candidate-window verification requires real input events
+- Multi-monitor master/slave role testing deferred
