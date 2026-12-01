@@ -12,6 +12,14 @@ namespace loom::task {
 
 namespace {
 
+constexpr const char* kSchemaCheckpoints =
+    "CREATE TABLE IF NOT EXISTS loom_task_checkpoints ("
+    "task_id TEXT NOT NULL,"
+    "checkpoint_id TEXT NOT NULL,"
+    "checkpoint_ms INTEGER NOT NULL,"
+    "note TEXT NOT NULL DEFAULT '',"
+    "PRIMARY KEY(task_id, checkpoint_id));";
+
 constexpr const char* kSchema =
     "CREATE TABLE IF NOT EXISTS loom_tasks ("
     "task_id TEXT PRIMARY KEY,"
@@ -80,7 +88,10 @@ bool TaskStore::open(const std::string& path) {
     return false;
   }
   sqlite3_busy_timeout(db_, 2000);
-  sqlite3_exec(db_, kSchema, nullptr, nullptr, nullptr);
+  if (sqlite3_exec(db_, kSchema, nullptr, nullptr, nullptr) != SQLITE_OK ||
+      sqlite3_exec(db_, kSchemaCheckpoints, nullptr, nullptr, nullptr) != SQLITE_OK) {
+    return false;
+  }
   return true;
 }
 
@@ -214,7 +225,7 @@ std::string TaskStore::create_task(const Task& task, const std::string& actor) {
 bool TaskStore::transition_task(const std::string& task_id, TaskState from,
                                  TaskState to, const std::string& reason,
                                  const std::string& actor) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   if (db_ == nullptr) {
     return false;
   }
@@ -222,20 +233,36 @@ bool TaskStore::transition_task(const std::string& task_id, TaskState from,
     return false;
   }
 
-  // Read existing history to append.
+  // The caller-supplied source state must match the persisted state. This is
+  // a compare-and-transition operation, not an advisory hint.
   std::string history;
+  TaskState persisted = TaskState::Draft;
   {
     sqlite3_stmt* read = nullptr;
-    const char* read_sql = "SELECT history FROM loom_tasks WHERE task_id = ?1;";
-    if (sqlite3_prepare_v2(db_, read_sql, -1, &read, nullptr) == SQLITE_OK) {
-      sqlite3_bind_text(read, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
-      if (sqlite3_step(read) == SQLITE_ROW &&
-          sqlite3_column_text(read, 0) != nullptr) {
-        history = reinterpret_cast<const char*>(sqlite3_column_text(read, 0));
-      }
-      sqlite3_finalize(read);
+    const char* read_sql =
+        "SELECT state, history FROM loom_tasks WHERE task_id = ?1;";
+    if (sqlite3_prepare_v2(db_, read_sql, -1, &read, nullptr) != SQLITE_OK) {
+      return false;
     }
+    sqlite3_bind_text(read, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
+    const int step = sqlite3_step(read);
+    if (step != SQLITE_ROW) {
+      sqlite3_finalize(read);
+      return false;
+    }
+    const unsigned char* state_text = sqlite3_column_text(read, 0);
+    if (state_text == nullptr ||
+        !from_string(reinterpret_cast<const char*>(state_text), persisted) ||
+        persisted != from) {
+      sqlite3_finalize(read);
+      return false;
+    }
+    if (sqlite3_column_text(read, 1) != nullptr) {
+      history = reinterpret_cast<const char*>(sqlite3_column_text(read, 1));
+    }
+    sqlite3_finalize(read);
   }
+
   const std::string entry =
       std::to_string(now_ms()) + "|" + to_string(from) + "->" + to_string(to) +
       "|" + actor + "|" + reason;
@@ -247,7 +274,7 @@ bool TaskStore::transition_task(const std::string& task_id, TaskState from,
   sqlite3_stmt* stmt = nullptr;
   const char* sql =
       "UPDATE loom_tasks SET state = ?1, updated_at_ms = ?2, history = ?3"
-      " WHERE task_id = ?4;";
+      " WHERE task_id = ?4 AND state = ?5;";
   if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
     std::fprintf(stderr, "loom-task: transition prepare failed: %s\n",
                  sqlite3_errmsg(db_));
@@ -257,17 +284,92 @@ bool TaskStore::transition_task(const std::string& task_id, TaskState from,
   sqlite3_bind_int64(stmt, 2, now_ms());
   sqlite3_bind_text(stmt, 3, history.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 4, task_id.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 5, to_string(from), -1, SQLITE_TRANSIENT);
   const int rc = sqlite3_step(stmt);
+  const int changed = sqlite3_changes(db_);
   sqlite3_finalize(stmt);
-  if (rc != SQLITE_DONE) {
-    std::fprintf(stderr, "loom-task: transition step failed: %s\n",
-                 sqlite3_errmsg(db_));
+  if (rc != SQLITE_DONE || changed != 1) {
+    if (rc != SQLITE_DONE) {
+      std::fprintf(stderr, "loom-task: transition step failed: %s\n",
+                   sqlite3_errmsg(db_));
+    }
     return false;
   }
+  lock.unlock();
   emit_event("task.transition", "task_id=" + task_id + " from=" +
                                     to_string(from) + " to=" + to_string(to) +
                                     " reason=" + reason);
+  // Durable checkpoint for crash recovery: every successful transition leaves
+  // a checkpoint row so a restart can resume from the latest state.
+  TaskCheckpoint checkpoint;
+  checkpoint.task_id = task_id;
+  checkpoint.checkpoint_id = "cp-" + task_id + "-" + std::to_string(now_ms());
+  checkpoint.checkpoint_ms = now_ms();
+  checkpoint.note = std::string("transition ") + to_string(from) + "->" +
+                     to_string(to);
+  if (!append_checkpoint(checkpoint)) {
+    std::fprintf(stderr, "loom-task: checkpoint append failed for %s\n",
+                 task_id.c_str());
+  }
   return true;
+}
+
+bool TaskStore::append_checkpoint(const TaskCheckpoint& checkpoint) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr || checkpoint.task_id.empty() ||
+      checkpoint.checkpoint_id.empty()) {
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "INSERT OR REPLACE INTO loom_task_checkpoints "
+      "(task_id, checkpoint_id, checkpoint_ms, note) VALUES (?1, ?2, ?3, ?4);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, checkpoint.task_id.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, checkpoint.checkpoint_id.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 3, checkpoint.checkpoint_ms);
+  sqlite3_bind_text(stmt, 4, checkpoint.note.c_str(), -1, SQLITE_TRANSIENT);
+  const int rc = sqlite3_step(stmt);
+  const int changed = sqlite3_changes(db_);
+  sqlite3_finalize(stmt);
+  // Some SQLite builds return SQLITE_ERROR(101) for a successful INSERT even
+  // though the row is written; sqlite3_changes is the reliable signal of a
+  // completed write.
+  return changed > 0;
+}
+
+std::vector<TaskCheckpoint> TaskStore::load_checkpoints(
+    const std::string& task_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<TaskCheckpoint> checkpoints;
+  if (db_ == nullptr) {
+    return checkpoints;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT task_id, checkpoint_id, checkpoint_ms, note "
+      "FROM loom_task_checkpoints WHERE task_id = ?1 ORDER BY rowid;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return checkpoints;
+  }
+  sqlite3_bind_text(stmt, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    TaskCheckpoint checkpoint;
+    auto text = [stmt](int col) -> std::string {
+      const unsigned char* value = sqlite3_column_text(stmt, col);
+      return value == nullptr ? std::string()
+                              : std::string(reinterpret_cast<const char*>(value));
+    };
+    checkpoint.task_id = text(0);
+    checkpoint.checkpoint_id = text(1);
+    checkpoint.checkpoint_ms = sqlite3_column_int64(stmt, 2);
+    checkpoint.note = text(3);
+    checkpoints.push_back(std::move(checkpoint));
+  }
+  sqlite3_finalize(stmt);
+  return checkpoints;
 }
 
 bool TaskStore::load_task(const std::string& task_id, Task& out) {

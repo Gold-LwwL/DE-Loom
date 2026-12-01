@@ -64,14 +64,15 @@ bool is_valid_transition(TaskState from, TaskState to) {
       return to == TaskState::Queued || to == TaskState::Cancelled;
     case TaskState::Queued:
       return to == TaskState::Running || to == TaskState::Blocked ||
-             to == TaskState::Cancelled;
+             to == TaskState::RecoveryRequired || to == TaskState::Cancelled;
     case TaskState::Running:
       return to == TaskState::Completed || to == TaskState::Failed ||
              to == TaskState::Paused || to == TaskState::NeedsUserInput ||
              to == TaskState::RecoveryRequired || to == TaskState::Cancelled;
     case TaskState::Paused:
       return to == TaskState::Running || to == TaskState::Ready ||
-             to == TaskState::Failed || to == TaskState::Cancelled;
+             to == TaskState::Failed || to == TaskState::RecoveryRequired ||
+             to == TaskState::Cancelled;
     case TaskState::Blocked:
       return to == TaskState::Ready || to == TaskState::NeedsUserInput ||
              to == TaskState::Cancelled;

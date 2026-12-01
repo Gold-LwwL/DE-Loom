@@ -1,6 +1,7 @@
 #include "loom/brain/brain.h"
 
 #include <chrono>
+#include <cstdio>
 #include <sstream>
 
 #include "loom/interaction/command_parser.h"
@@ -20,6 +21,37 @@ std::string join_targets(const std::vector<std::string>& targets) {
   return out;
 }
 
+std::string json_escape(const std::string& input) {
+  std::string out;
+  out.reserve(input.size() + 8);
+  for (unsigned char c : input) {
+    switch (c) {
+      case '\\': out += "\\\\"; break;
+      case '"': out += "\\\""; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out += static_cast<char>(c);
+        }
+    }
+  }
+  return out;
+}
+
+int64_t wall_clock_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
 }  // namespace
 
 Brain::Brain(platform::EventStore* events, platform::QuestionStore* questions,
@@ -30,20 +62,59 @@ Brain::Brain(platform::EventStore* events, platform::QuestionStore* questions,
 
 Brain::Brain() = default;
 
-void Brain::persist(const std::string& event_type, const std::string& payload) {
-  if (events_ != nullptr) {
-    loom::platform::EventEnvelope envelope;
-    envelope.event_id = "ev-" + event_type + "-" + std::to_string(payload.size());
-    envelope.event_type = event_type;
-    envelope.occurred_at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch())
-                                .count();
-    envelope.observed_at_ms = envelope.occurred_at_ms;
-    envelope.source_id = "loom-brain";
-    envelope.payload = payload;
-    envelope.severity = loom::platform::Severity::Info;
-    events_->add_event(envelope);
+Brain::~Brain() { stop_patrol(); }
+
+void Brain::start_patrol(int interval_ms) {
+  if (interval_ms <= 0) {
+    interval_ms = 60000;
   }
+  if (patrol_running_.exchange(true)) {
+    return;
+  }
+  patrol_thread_ = std::thread([this, interval_ms]() {
+    std::unique_lock<std::mutex> lock(patrol_mutex_);
+    while (patrol_running_.load()) {
+      patrol_cv_.wait_for(lock, std::chrono::milliseconds(interval_ms),
+                          [this]() { return !patrol_running_.load(); });
+      if (!patrol_running_.load()) {
+        break;
+      }
+      lock.unlock();
+      try {
+        patrol();
+      } catch (...) {
+        // A patrol failure must not kill the supervision loop.
+      }
+      lock.lock();
+    }
+  });
+}
+
+void Brain::stop_patrol() {
+  if (!patrol_running_.exchange(false)) {
+    return;
+  }
+  patrol_cv_.notify_all();
+  if (patrol_thread_.joinable()) {
+    patrol_thread_.join();
+  }
+}
+
+void Brain::persist(const std::string& event_type, const std::string& payload) {
+  if (events_ == nullptr) {
+    return;
+  }
+  loom::platform::EventEnvelope envelope;
+  const int64_t now = wall_clock_ms();
+  envelope.event_id = "ev-" + event_type + "-" + std::to_string(now) + "-" +
+                      std::to_string(event_sequence_.fetch_add(1));
+  envelope.event_type = event_type;
+  envelope.occurred_at_ms = now;
+  envelope.observed_at_ms = now;
+  envelope.source_id = "loom-brain";
+  envelope.payload = payload;
+  envelope.severity = loom::platform::Severity::Info;
+  events_->add_event(envelope);
 }
 
 SubmitResult Brain::submit_request(const std::string& text) {
@@ -142,7 +213,8 @@ bool Brain::answer_question(const std::string& question_id,
   // Continue flow: re-parse the answer as a business request to create a
   // task proposal.
   const interaction::CommandParseResult parsed = interaction::CommandParser().parse(answer);
-  if (parsed.ok && engine_ != nullptr && !parsed.operation.targets.empty()) {
+  if (parsed.ok && engine_ != nullptr && tasks_ != nullptr &&
+      !parsed.operation.targets.empty()) {
     task::Task task;
     task.task_id = tasks_->next_task_id();
     task.identity = parsed.operation.type;
@@ -157,7 +229,7 @@ bool Brain::answer_question(const std::string& question_id,
       return true;
     }
   }
-  return true;
+  return false;
 }
 
 std::string Brain::consult(const std::string& query) {
@@ -166,7 +238,8 @@ std::string Brain::consult(const std::string& query) {
     return {};
   }
   const std::string body =
-      "{\"purpose\":\"brain-consult\",\"question\":\"" + query + "\"}";
+      "{\"purpose\":\"brain-consult\",\"question\":\"" +
+      json_escape(query) + "\"}";
   const std::string response = gateway_->post_json("/api/generate", body);
   if (!response.empty()) {
     persist("model.gateway.response", "query=" + query + " response=" + response);
@@ -216,9 +289,20 @@ Brain::RecoveryReport Brain::recover() {
 
   std::vector<platform::UserQuestion> pending;
   questions_->load_by_status("pending", pending);
-  const int pending_count = static_cast<int>(pending.size());
-  report.pending_questions = pending_count;
-  report.expired_questions = 0;
+  report.pending_questions = static_cast<int>(pending.size());
+  std::vector<platform::UserQuestion> expired;
+  questions_->load_by_status("expired", expired);
+  report.expired_questions = static_cast<int>(expired.size());
+  // Checkpoint reconciliation: each transition leaves a durable checkpoint;
+  // report how many active tasks have checkpoints so recovery can resume from
+  // them (docs/12 data recovery).
+  int checkpoint_tasks = 0;
+  for (const auto& task : tasks_all) {
+    if (tasks_->load_checkpoints(task.task_id).size() > 0) {
+      ++checkpoint_tasks;
+    }
+  }
+  report.notes.push_back("checkpoints=" + std::to_string(checkpoint_tasks));
   return report;
 }
 

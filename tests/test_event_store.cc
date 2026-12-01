@@ -29,6 +29,13 @@ int main() {
   e.occurred_at_ms = 1000;
   assert(store.add_event(e));
 
+  // New enrichment columns (observed_at_ms, correlation_id, causation_id)
+  // must persist and round-trip (docs/12 event history).
+  e.observed_at_ms = 555;
+  e.correlation_id = "corr-1";
+  e.causation_id = "caus-1";
+  assert(store.add_event(e));
+
   // Idempotent: same event id does not create a second row.
   assert(store.add_event(e));
 
@@ -42,6 +49,9 @@ int main() {
   assert(loaded[0].schema_version == 1);
   assert(loaded[0].occurred_at_ms == 1000);
   assert(loaded[0].source_id == "loom-brain");
+  assert(loaded[0].observed_at_ms == 555);
+  assert(loaded[0].correlation_id == "corr-1");
+  assert(loaded[0].causation_id == "caus-1");
 
   store.close();
   std::printf("event_store_test OK\n");

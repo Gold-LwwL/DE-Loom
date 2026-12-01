@@ -109,14 +109,10 @@ std::string join(const std::vector<std::string>& items) {
   return out;
 }
 
-// Engine and collector outlive the Brain (main scope), so the Brain's raw
-// pointers stay valid for its whole lifetime.
-void make_brain(Dependencies& deps, loom::interaction::OperationEngine& engine,
-                loom::brain::StateCollector& collector,
-                loom::brain::Brain& out_brain) {
+// Registers the operation handlers on the engine (and does not construct the
+// Brain itself: the Brain is built in main() and must outlive every dependency).
+void make_brain(loom::interaction::OperationEngine& engine) {
   register_engine_handlers(engine);
-  out_brain = loom::brain::Brain(&deps.events, &deps.questions, &deps.tasks,
-                                 &deps.gateway, &engine, &collector);
 }
 
 }  // namespace
@@ -129,11 +125,12 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  auto deps = make_dependencies();
+  Dependencies* deps = make_dependencies();
   loom::interaction::OperationEngine engine;
   loom::brain::StateCollector collector;
-  loom::brain::Brain brain;
-  make_brain(*deps, engine, collector, brain);
+  make_brain(engine);
+  loom::brain::Brain brain(&deps->events, &deps->questions, &deps->tasks,
+                           &deps->gateway, &engine, &collector);
 
   std::vector<std::string> args;
   for (int i = 1; i < argc; ++i) {

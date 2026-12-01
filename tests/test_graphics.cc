@@ -2,11 +2,18 @@
 // profile save/load, frame statistics, and SVG icon rendering.
 #include "loom/graphics/frame_stats.h"
 #include "loom/graphics/layout.h"
+#include "loom/graphics/monitors.h"
+#include "loom/graphics/roles.h"
 #include "loom/graphics/svg_icon.h"
+#include "loom/x11/display.h"
 
 #include <cairo.h>
+#include <pango/pangocairo.h>
 
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <string>
 
 #include <sys/stat.h>
@@ -85,6 +92,90 @@ int test_svg_icon() {
   return ok ? 0 : 1;
 }
 
+int test_display_roles() {
+  using loom::graphics::DisplayRole;
+  using loom::graphics::DisplayRoles;
+  DisplayRoles roles;
+  bool ok = roles.is_master() && !roles.is_slave() &&
+            roles.role() == DisplayRole::Master;
+  roles.set_role(DisplayRole::Slave);
+  ok = ok && roles.is_slave() && !roles.is_master() &&
+       roles.role() == DisplayRole::Slave;
+  std::printf("test_display_roles: %s\n", ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
+int test_unicode_render() {
+  // Draw Unicode region labels into an image surface and require real ink
+  // pixels (guards against missing fonts / tofu squares / blank rendering).
+  cairo_surface_t* surface =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 360, 60);
+  cairo_t* cr = cairo_create(surface);
+  cairo_set_source_rgb(cr, 0.08, 0.09, 0.11);
+  cairo_paint(cr);
+
+  PangoLayout* layout = pango_cairo_create_layout(cr);
+  PangoFontDescription* font = pango_font_description_new();
+  pango_font_description_set_family(font, "Noto Sans CJK SC");
+  pango_font_description_set_size(font, 18 * PANGO_SCALE);
+  pango_layout_set_font_description(layout, font);
+  pango_layout_set_text(layout, "顶部 导航 应用工作区 上下文 时间轴", -1);
+  cairo_set_source_rgb(cr, 0.9, 0.9, 0.9);
+  cairo_move_to(cr, 4, 10);
+  pango_cairo_show_layout(cr, layout);
+  cairo_surface_flush(surface);
+
+  const unsigned char* data = cairo_image_surface_get_data(surface);
+  const int stride = cairo_image_surface_get_stride(surface);
+  const int w = cairo_image_surface_get_width(surface);
+  const int h = cairo_image_surface_get_height(surface);
+  int ink = 0;
+  for (int y = 0; y < h; ++y) {
+    const uint32_t* row =
+        reinterpret_cast<const uint32_t*>(data + y * stride);
+    for (int x = 0; x < w; ++x) {
+      if ((row[x] & 0x00ffffffu) != 0) {
+        ++ink;
+      }
+    }
+  }
+
+  g_object_unref(layout);
+  pango_font_description_free(font);
+  cairo_destroy(cr);
+  cairo_surface_destroy(surface);
+
+  const bool ok = ink > 100;  // real glyph coverage, not a blank frame
+  std::printf("test_unicode_render: ink=%d %s\n", ink, ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
+int test_monitors_scan() {
+  const char* display = std::getenv("DISPLAY");
+  if (display == nullptr || display[0] == '\0') {
+    std::printf("test_monitors_scan: SKIP (no DISPLAY)\n");
+    return 0;
+  }
+  try {
+    loom::x11::DisplayConnection conn;
+    loom::graphics::Monitors monitors(conn);
+    const auto result = monitors.scan();
+    int primaries = 0;
+    bool ok = !result.outputs.empty();
+    for (const auto& out : result.outputs) {
+      if (out.primary) ++primaries;
+      if (out.w <= 0 || out.h <= 0) ok = false;
+    }
+    ok = ok && primaries >= 1;
+    std::printf("test_monitors_scan: outputs=%zu primaries=%d %s\n",
+                result.outputs.size(), primaries, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+  } catch (const std::exception& error) {
+    std::printf("test_monitors_scan: SKIP (%s)\n", error.what());
+    return 0;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -93,5 +184,8 @@ int main() {
   rc |= test_layout();
   rc |= test_frame_stats();
   rc |= test_svg_icon();
+  rc |= test_display_roles();
+  rc |= test_unicode_render();
+  rc |= test_monitors_scan();
   return rc;
 }

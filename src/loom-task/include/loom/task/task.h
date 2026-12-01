@@ -31,6 +31,13 @@ bool is_valid_transition(TaskState from, TaskState to);
 
 // Persistent task object per docs/09. Brain creates proposals (Draft/Blocked)
 // and never executes business commands itself.
+struct TaskCheckpoint {
+  std::string task_id;
+  std::string checkpoint_id;
+  int64_t checkpoint_ms = 0;
+  std::string note;
+};
+
 struct Task {
   std::string task_id;
   std::string identity;

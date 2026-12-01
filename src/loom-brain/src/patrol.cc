@@ -43,7 +43,10 @@ PatrolResult Patrol::inspect(task::TaskStore& tasks,
   std::vector<platform::UserQuestion> pending;
   questions.load_by_status("pending", pending);
   for (const auto& question : pending) {
-    if (now - question.created_at_ms >= question_timeout_ms_) {
+    const int64_t deadline = question.deadline_ms > 0
+                                 ? question.deadline_ms
+                                 : question.created_at_ms + question_timeout_ms_;
+    if (deadline > 0 && now >= deadline) {
       if (questions.expire_question(question.question_id)) {
         result.expired_questions++;
         result.notes.push_back(question.question_id + " expired");

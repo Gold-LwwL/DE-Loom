@@ -53,9 +53,11 @@ class DecisionEngine {
 
     decision.kind = DecisionKind::AskUser;
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now().time_since_epoch())
-                         .count();
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
     decision.question.question_id = "q-" + std::to_string(now);
+    decision.question.created_at_ms = now;
+    decision.question.deadline_ms = now + 10 * 60 * 1000;
     decision.question.context_id = op.context_id;
     const std::string target = op.targets.empty()
                                     ? op.type

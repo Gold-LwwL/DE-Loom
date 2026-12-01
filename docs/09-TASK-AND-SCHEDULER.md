@@ -39,6 +39,9 @@ Execution 记录： - 已完成步骤。 - 外部副作用。 - 幂等性。 - �
 重启后不能盲目重跑删除、付款、配置写入、网络变更等操作。状态不确定时进入
 `RECOVERY_REQUIRED` 并请求核对。
 
+任务迁移会写入 durable 检查点（`loom_task_checkpoints`，`TaskCheckpoint`），
+重启恢复时可据此核对与补全最近状态。
+
 ## 6. Production Scheduler
 
 负责： - CPU Worker Pool。 - GPU Resource Manager。 - 显存预算。 -

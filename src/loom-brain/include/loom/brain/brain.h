@@ -1,6 +1,11 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "loom/brain/decision_engine.h"
@@ -35,7 +40,12 @@ class Brain {
   Brain(platform::EventStore* events, platform::QuestionStore* questions,
         task::TaskStore* tasks, platform::ModelGateway* gateway,
         interaction::OperationEngine* engine, StateCollector* collector);
-  ~Brain() = default;
+  ~Brain();
+
+  // Starts/stops the required periodic patrol loop. The loop is event-driven
+  // between ticks and never executes business commands itself.
+  void start_patrol(int interval_ms = 60000);
+  void stop_patrol();
 
   // Submits a user request: parse -> Operation Engine validation -> rule
   // decision -> task proposal (Draft) or durable user question.
@@ -72,6 +82,11 @@ class Brain {
   StateCollector* collector_ = nullptr;
   DecisionEngine decision_;
   Patrol patrol_;
+  std::atomic<uint64_t> event_sequence_{0};
+  std::atomic<bool> patrol_running_{false};
+  std::thread patrol_thread_;
+  std::mutex patrol_mutex_;
+  std::condition_variable patrol_cv_;
 };
 
 }  // namespace loom::brain

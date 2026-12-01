@@ -40,6 +40,11 @@ class TaskStore {
 
   bool load_task(const std::string& task_id, Task& out);
 
+  // Appends a durable execution checkpoint for crash recovery.
+  bool append_checkpoint(const TaskCheckpoint& checkpoint);
+
+  std::vector<TaskCheckpoint> load_checkpoints(const std::string& task_id) const;
+
   // Loads all tasks; used by recovery/reconciliation.
   std::vector<Task> load_all();
 
@@ -55,7 +60,7 @@ class TaskStore {
 
   sqlite3* db_ = nullptr;
   EventSink sink_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
 };
 
 }  // namespace loom::task

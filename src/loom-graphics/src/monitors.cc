@@ -69,7 +69,8 @@ Monitors::ScanResult Monitors::scan() {
     result.outputs.push_back(info);
     XRRFreeCrtcInfo(crtc);
     XRRFreeOutputInfo(output);
-    break;  // one connected primary per screen in P2
+    // Enumerate all connected outputs so master/slave role selection and
+    // hotplug added/removed detection work with more than one monitor.
   }
   XRRFreeScreenResources(res);
 

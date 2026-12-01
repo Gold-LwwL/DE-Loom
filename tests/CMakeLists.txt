@@ -2,6 +2,8 @@ enable_testing()
 
 add_executable(test_event_bus test_event_bus.cc)
 add_executable(test_event_store test_event_store.cc)
+add_executable(test_task_store test_task_store.cc)
+target_link_libraries(test_task_store PRIVATE loom-task)
 add_executable(test_desktop test_desktop.cc)
 
 target_link_libraries(test_event_bus PRIVATE loom-platform)
@@ -26,6 +28,7 @@ target_link_libraries(test_integration PRIVATE loom-integration)
 
 add_test(NAME event_bus COMMAND test_event_bus)
 add_test(NAME event_store COMMAND test_event_store)
+add_test(NAME task_store COMMAND test_task_store)
 add_test(NAME desktop COMMAND test_desktop)
 add_test(NAME graphics COMMAND test_graphics)
 add_test(NAME task_state_machine COMMAND test_brain)

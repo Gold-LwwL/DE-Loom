@@ -13,6 +13,10 @@ Git 不应作为高频运行状态数据库。
 历史快照索引。 - 用户待答问题。 - 应用实例和插件实例。 -
 调试会话和诊断结果。
 
+任务迁移的 durable 检查点（`loom_task_checkpoints`）与带关联/因果标识的
+事件字段（`observed_at_ms`、`correlation_id`、`causation_id`）也属于运行状态
+持久化，需随 schema 迁移策略一起管理。
+
 大文件留在文件系统，数据库只存引用、元数据和必要索引。
 
 ## 3. SQLite 约束
