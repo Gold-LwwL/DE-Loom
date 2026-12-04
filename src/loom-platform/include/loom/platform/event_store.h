@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "loom/platform/event.h"
+#include "loom/platform/schema_migration.h"
 
 struct sqlite3;
 
@@ -17,7 +18,7 @@ Severity severity_from_text(const char* text);
 
 // Minimal SQLite-backed event store (docs/12 Persistence: events versioned,
 // deduped, replayable). WAL mode, single writer, schema versioned.
-class EventStore {
+class EventStore : public SchemaStore {
  public:
   EventStore() = default;
   ~EventStore();
@@ -34,6 +35,13 @@ class EventStore {
 
   // Loads the most recent n events (for recovery / patrol); returns count.
   int load_events(int n, std::vector<EventEnvelope>& out) const;
+
+  // ADR-004: schema migration hooks (capability increment only).
+  const char* store_name() const { return "EventStore"; }
+  int64_t schema_version() const { return 2; }
+  bool migrate(MigrationContext& ctx);
+  bool restore_backup(const std::string& backup_path);
+  const std::string& db_path() const { return path_; }
 
  private:
   sqlite3* db_ = nullptr;

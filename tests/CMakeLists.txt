@@ -1,5 +1,10 @@
 enable_testing()
 
+# Tests use plain assert() as their assertion mechanism. Release builds define
+# NDEBUG, which would compile every assertion out and make the suite vacuous.
+# Applies to all test targets defined in this directory.
+add_compile_options(-UNDEBUG)
+
 add_executable(test_event_bus test_event_bus.cc)
 add_executable(test_event_store test_event_store.cc)
 add_executable(test_task_store test_task_store.cc)
@@ -17,6 +22,8 @@ add_executable(test_object test_object.cc)
 add_executable(test_scheduler test_scheduler.cc)
 add_executable(test_editor test_editor.cc)
 add_executable(test_integration test_integration.cc)
+add_executable(test_schema_migration test_schema_migration.cc)
+add_executable(test_runtime test_runtime.cc)
 
 target_link_libraries(test_graphics PRIVATE loom-graphics)
 target_link_libraries(test_brain PRIVATE loom-brain-core)
@@ -25,6 +32,8 @@ target_link_libraries(test_object PRIVATE loom-object)
 target_link_libraries(test_scheduler PRIVATE loom-schedule)
 target_link_libraries(test_editor PUBLIC loom-editor)
 target_link_libraries(test_integration PRIVATE loom-integration)
+target_link_libraries(test_schema_migration PRIVATE loom-platform)
+target_link_libraries(test_runtime PRIVATE loom-runtime)
 
 add_test(NAME event_bus COMMAND test_event_bus)
 add_test(NAME event_store COMMAND test_event_store)
@@ -37,3 +46,5 @@ add_test(NAME object COMMAND test_object)
 add_test(NAME scheduler COMMAND test_scheduler)
 add_test(NAME editor COMMAND test_editor)
 add_test(NAME integration COMMAND test_integration)
+add_test(NAME schema_migration COMMAND test_schema_migration)
+add_test(NAME runtime COMMAND test_runtime)

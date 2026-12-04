@@ -15,6 +15,35 @@ namespace loom::object {
 
 namespace {
 
+bool column_exists(sqlite3* db, const char* table, const char* column) {
+  std::string sql = std::string("PRAGMA table_info(") + table + ");";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  bool found = false;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const unsigned char* name = sqlite3_column_text(stmt, 1);
+    if (name != nullptr &&
+        std::string(reinterpret_cast<const char*>(name)) == column) {
+      found = true;
+      break;
+    }
+  }
+  sqlite3_finalize(stmt);
+  return found;
+}
+
+void ensure_column(sqlite3* db, const char* table, const char* column,
+                   const char* definition) {
+  if (!column_exists(db, table, column)) {
+    const std::string sql =
+        std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " +
+        definition + ";";
+    sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+  }
+}
+
 constexpr const char* kSchemaObjects =
     "CREATE TABLE IF NOT EXISTS loom_objects ("
     "object_id TEXT PRIMARY KEY,"
@@ -218,6 +247,26 @@ bool ObjectStore::open(const std::string& path) {
   std::lock_guard<std::mutex> lock(mutex_);
   close_locked();
   db_ = new_db;
+  path_ = path;
+  // ADR-004 version guard: register migration definitions and migrate up to
+  // the current schema version on open (capability increment only).
+  {
+    loom::platform::MigrationDefinition def;
+    def.store_name = "ObjectStore";
+    def.target_version = 2;
+    def.description =
+        "object store schema capability (objects/tags/boxes/members/notes)";
+    def.migrate_fn = [](loom::platform::MigrationContext& ctx) {
+      loom::platform::ensure_column(ctx.db, "loom_objects", "notes",
+                                    "TEXT NOT NULL DEFAULT ''");
+      return true;
+    };
+    std::vector<loom::platform::MigrationDefinition*> defs;
+    defs.push_back(&def);
+    loom::platform::register_migrations("ObjectStore", defs);
+    loom::platform::register_store("ObjectStore", *this);
+  }
+  loom::platform::ensure_schema_migrated("ObjectStore", new_db);
   return true;
 }
 
@@ -599,6 +648,41 @@ std::string ObjectStore::next_box_id() const {
     return "box-" + std::to_string(n + 1);
   }
   return "box-1";
+}
+
+bool ObjectStore::migrate(loom::platform::MigrationContext& ctx) {
+  (void)ctx;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr) {
+    return false;
+  }
+  // ADR-004 capability increment: ensure the object schema fields exist. This
+  // is idempotent and preserves existing rows.
+  ensure_column(db_, "loom_objects", "notes", "TEXT NOT NULL DEFAULT ''");
+  return true;
+}
+
+bool ObjectStore::restore_backup(const std::string& backup_path) {
+  if (db_ == nullptr || path_.empty()) {
+    return false;
+  }
+  FILE* in = std::fopen(backup_path.c_str(), "rb");
+  if (in == nullptr) {
+    return false;
+  }
+  FILE* out = std::fopen(path_.c_str(), "wb");
+  if (out == nullptr) {
+    std::fclose(in);
+    return false;
+  }
+  char buffer[8192];
+  size_t n;
+  while ((n = std::fread(buffer, 1, sizeof(buffer), in)) > 0) {
+    std::fwrite(buffer, 1, n, out);
+  }
+  std::fclose(in);
+  std::fclose(out);
+  return true;
 }
 
 }  // namespace loom::object

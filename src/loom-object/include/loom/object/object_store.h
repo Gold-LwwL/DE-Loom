@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "loom/object/object.h"
+#include "loom/platform/schema_migration.h"
 
 struct sqlite3;
 
@@ -13,7 +14,7 @@ namespace loom::object {
 // SQLite-backed object/resource store (docs/07): stable object ids, tags,
 // Boxes (manual + rule), membership, search, scan error notes.
 // Filesystem is authoritative; this store is a read-only index + membership.
-class ObjectStore {
+class ObjectStore : public loom::platform::SchemaStore {
  public:
   ObjectStore() = default;
   ~ObjectStore();
@@ -58,7 +59,16 @@ class ObjectStore {
   // Next free box id suffix.
   std::string next_box_id() const;
 
+  // ADR-004: schema migration hooks (capability increment only).
+  const char* store_name() const { return "ObjectStore"; }
+  int64_t schema_version() const { return 2; }
+  bool migrate(loom::platform::MigrationContext& ctx);
+  bool restore_backup(const std::string& backup_path);
+  const std::string& db_path() const { return path_; }
+
  private:
+  std::string path_;
+
   // Closes the database handle; caller must hold mutex_.
   void close_locked();
 

@@ -13,4 +13,5 @@ target_include_directories(loom-task PUBLIC
 target_link_libraries(loom-task PUBLIC
   SQLite::SQLite3
   Threads::Threads
+  loom-platform
 )

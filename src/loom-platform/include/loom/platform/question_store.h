@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "loom/platform/schema_migration.h"
+
 struct sqlite3;
 
 namespace loom::platform {
@@ -26,7 +28,7 @@ struct UserQuestion {
   int64_t answered_at_ms = 0;
 };
 
-class QuestionStore {
+class QuestionStore : public SchemaStore {
  public:
   QuestionStore() = default;
   ~QuestionStore();
@@ -49,7 +51,16 @@ class QuestionStore {
   // Marks a pending question as expired (used by Patrol); returns false on error.
   bool expire_question(const std::string& question_id);
 
+  // ADR-004: schema migration hooks (capability increment only).
+  const char* store_name() const { return "QuestionStore"; }
+  int64_t schema_version() const { return 2; }
+  bool migrate(MigrationContext& ctx);
+  bool restore_backup(const std::string& backup_path);
+  const std::string& db_path() const { return path_; }
+
  private:
+  std::string path_;
+
   // Closes the database handle; caller must hold mutex_.
   void close_locked();
 

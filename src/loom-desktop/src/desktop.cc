@@ -4,6 +4,8 @@
 #include "loom/x11/embedding.h"
 #include "loom/x11/window.h"
 
+#include "loom/graphics/monitors.h"
+
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 
@@ -54,14 +56,37 @@ void LoomDesktop::create_layout() {
   Display* dpy = display_.display();
   int screen = display_.screen();
 
+  // Unified desktop main window (single unified desktop per docs/04).
+  // Full-screen on the primary display (one-primary-multiple-slave model):
+  // size it to the primary monitor's real geometry so the desktop fills the
+  // primary screen, and size the layout engine to match so the region rects
+  // cover the full window (docs/04).
+  graphics::Monitors monitors(display_);
+  const graphics::Monitors::ScanResult scan = monitors.scan();
+  graphics::MonitorInfo primary;
+  for (const auto& out : scan.outputs) {
+    if (out.primary) {
+      primary = out;
+      break;
+    }
+  }
+  int screen_w = primary.w;
+  int screen_h = primary.h;
+  if (screen_w < 100 || screen_h < 100) {
+    // No sane primary detected: fall back to a default full-screen size.
+    screen_w = 1920;
+    screen_h = 1080;
+  }
+
   // Unified desktop main window (single unified desktop per docs/04). Owned
   // for the whole desktop lifetime so it is never destroyed mid-desktop.
-  main_window_ = std::make_unique<loom::x11::BasicWindow>(display_, 800, 600, title_);
+  main_window_ = std::make_unique<loom::x11::BasicWindow>(display_, screen_w,
+                                                          screen_h, title_);
   main_window_id_ = main_window_->window_id();
 
   // P2 layout engine: structural layout computed from window size.
   layout_engine_ = graphics::LayoutEngine::default_profile();
-  layout_engine_.resize(800, 600);
+  layout_engine_.resize(screen_w, screen_h);
 
   for (int i = 0; i < 5; ++i) {
     const graphics::RegionRect rect = layout_engine_.rects()[i];
@@ -92,7 +117,11 @@ void LoomDesktop::create_layout() {
   }
 
   if (logger_) {
-    logger_->info("loom desktop main window + layout containers created");
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "loom desktop main window %dx%d + layout containers created",
+                  screen_w, screen_h);
+    logger_->info(line);
   }
 }
 

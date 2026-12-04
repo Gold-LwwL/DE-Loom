@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "loom/task/task.h"
+#include "loom/platform/schema_migration.h"
 
 struct sqlite3;
 
@@ -17,7 +18,7 @@ using EventSink = std::function<void(const std::string&, const std::string&)>;
 // Minimal SQLite-backed Task Engine (docs/09): persistent tasks with legal
 // state-machine transitions, history, and event emission for task lifecycle.
 // Brain only creates proposals (Draft/Blocked); execution is not part of this store.
-class TaskStore {
+class TaskStore : public loom::platform::SchemaStore {
  public:
   TaskStore() = default;
   ~TaskStore();
@@ -51,12 +52,21 @@ class TaskStore {
   // Persistence of the next free task id (lexicographic sequence).
   std::string next_task_id();
 
+  // ADR-004: schema migration hooks (capability increment only).
+  const char* store_name() const { return "TaskStore"; }
+  int64_t schema_version() const { return 2; }
+  bool migrate(loom::platform::MigrationContext& ctx);
+  bool restore_backup(const std::string& backup_path);
+  const std::string& db_path() const { return path_; }
+
  private:
   void emit_event(const std::string& event_type, const std::string& payload);
   // Closes the database handle; caller must hold mutex_.
   void close_locked();
   // Computes the next task id; caller must hold mutex_.
   std::string next_task_id_locked();
+
+  std::string path_;
 
   sqlite3* db_ = nullptr;
   EventSink sink_;

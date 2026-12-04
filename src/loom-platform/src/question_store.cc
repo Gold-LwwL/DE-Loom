@@ -52,6 +52,20 @@ bool QuestionStore::open(const std::string& path) {
   }
   sqlite3_busy_timeout(db_, 2000);
   sqlite3_exec(db_, kSchema, nullptr, nullptr, nullptr);
+  path_ = path;
+  // ADR-004 version guard: migrate up to the current schema version on open.
+  {
+    MigrationDefinition def;
+    def.store_name = "QuestionStore";
+    def.target_version = 2;
+    def.description = "question store schema capability (idempotent)";
+    def.migrate_fn = [](MigrationContext&) { return true; };
+    std::vector<MigrationDefinition*> defs;
+    defs.push_back(&def);
+    register_migrations("QuestionStore", defs);
+    register_store("QuestionStore", *this);
+  }
+  ensure_schema_migrated("QuestionStore", db_);
   return true;
 }
 
@@ -216,6 +230,39 @@ bool QuestionStore::expire_question(const std::string& question_id) {
   const int changed = sqlite3_changes(db_);
   sqlite3_finalize(stmt);
   return rc == SQLITE_DONE && changed == 1;
+}
+
+bool QuestionStore::migrate(MigrationContext& ctx) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr) {
+    return false;
+  }
+  // ADR-004 capability increment: the question schema is versioned; this step
+  // is idempotent and preserves existing rows.
+  return true;
+}
+
+bool QuestionStore::restore_backup(const std::string& backup_path) {
+  if (db_ == nullptr || path_.empty()) {
+    return false;
+  }
+  FILE* in = std::fopen(backup_path.c_str(), "rb");
+  if (in == nullptr) {
+    return false;
+  }
+  FILE* out = std::fopen(path_.c_str(), "wb");
+  if (out == nullptr) {
+    std::fclose(in);
+    return false;
+  }
+  char buffer[8192];
+  size_t n;
+  while ((n = std::fread(buffer, 1, sizeof(buffer), in)) > 0) {
+    std::fwrite(buffer, 1, n, out);
+  }
+  std::fclose(in);
+  std::fclose(out);
+  return true;
 }
 
 }  // namespace loom::platform

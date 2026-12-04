@@ -92,6 +92,34 @@ bool TaskStore::open(const std::string& path) {
       sqlite3_exec(db_, kSchemaCheckpoints, nullptr, nullptr, nullptr) != SQLITE_OK) {
     return false;
   }
+  path_ = path;
+  // ADR-004 version guard: register migration definitions and migrate up to
+  // the current schema version on open (capability increment only).
+  {
+    loom::platform::MigrationDefinition def;
+    def.store_name = "TaskStore";
+    def.target_version = 2;
+    def.description =
+        "task store schema capability (history/result/execution fields)";
+    def.migrate_fn = [](loom::platform::MigrationContext& ctx) {
+      loom::platform::ensure_column(ctx.db, "loom_tasks", "execution",
+                                    "TEXT NOT NULL DEFAULT ''");
+      loom::platform::ensure_column(ctx.db, "loom_tasks", "result",
+                                    "TEXT NOT NULL DEFAULT ''");
+      loom::platform::ensure_column(ctx.db, "loom_tasks", "recovery_policy",
+                                    "TEXT NOT NULL DEFAULT ''");
+      loom::platform::ensure_column(ctx.db, "loom_tasks", "updated_at_ms",
+                                    "TEXT NOT NULL DEFAULT ''");
+      loom::platform::ensure_column(ctx.db, "loom_tasks", "history",
+                                    "TEXT NOT NULL DEFAULT ''");
+      return true;
+    };
+    std::vector<loom::platform::MigrationDefinition*> defs;
+    defs.push_back(&def);
+    loom::platform::register_migrations("TaskStore", defs);
+    loom::platform::register_store("TaskStore", *this);
+  }
+  loom::platform::ensure_schema_migrated("TaskStore", db_);
   return true;
 }
 
@@ -453,6 +481,45 @@ std::vector<Task> TaskStore::load_all() {
   }
   sqlite3_finalize(stmt);
   return tasks;
+}
+
+bool TaskStore::migrate(loom::platform::MigrationContext& ctx) {
+  (void)ctx;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr) {
+    return false;
+  }
+  // ADR-004 capability increment: ensure the task schema fields exist. This is
+  // idempotent and preserves existing rows.
+  loom::platform::ensure_column(db_, "loom_tasks", "execution", "TEXT NOT NULL DEFAULT ''");
+  loom::platform::ensure_column(db_, "loom_tasks", "result", "TEXT NOT NULL DEFAULT ''");
+  loom::platform::ensure_column(db_, "loom_tasks", "recovery_policy", "TEXT NOT NULL DEFAULT ''");
+  loom::platform::ensure_column(db_, "loom_tasks", "updated_at_ms", "TEXT NOT NULL DEFAULT ''");
+  loom::platform::ensure_column(db_, "loom_tasks", "history", "TEXT NOT NULL DEFAULT ''");
+  return true;
+}
+
+bool TaskStore::restore_backup(const std::string& backup_path) {
+  if (db_ == nullptr || path_.empty()) {
+    return false;
+  }
+  FILE* in = std::fopen(backup_path.c_str(), "rb");
+  if (in == nullptr) {
+    return false;
+  }
+  FILE* out = std::fopen(path_.c_str(), "wb");
+  if (out == nullptr) {
+    std::fclose(in);
+    return false;
+  }
+  char buffer[8192];
+  size_t n;
+  while ((n = std::fread(buffer, 1, sizeof(buffer), in)) > 0) {
+    std::fwrite(buffer, 1, n, out);
+  }
+  std::fclose(in);
+  std::fclose(out);
+  return true;
 }
 
 }  // namespace loom::task

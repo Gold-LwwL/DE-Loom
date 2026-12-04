@@ -1,0 +1,55 @@
+# P0-validation runtime + schema migration completion validation log
+# Date: 2026-12-04
+# Branch: feature/p0-validation
+# Build: cmake -S . -B build -G Ninja; tests: ctest (Release + -UNDEBUG tests)
+
+## 1. Unit tests (ctest)
+event_bus .......... Passed  (publish/subscribe, dedup by event_id, published_count)
+event_store ....... Passed  (SQLite round-trip, schema_version/severity/时间戳, idempotent insert)
+task_store ........ Passed  (task CRUD, checkpoints, store schema capability migration)
+desktop ........... Passed  (embedding policy no-false-kill, config loader, layout containers)
+graphics ......... Passed
+task_state_machine Passed  (brain/task state machine)
+interaction ....... Passed
+object ............ Passed  (object store schema capability migration)
+scheduler ......... Passed
+editor ............ Passed
+integration ........ Passed
+schema_migration ... Passed  (versioned plan/apply, idempotent migration, failure rollback,
+                                event store compatibility with pre-migration DB, store capability migrations)
+runtime ........... Passed  (module lifecycle, reverse close, startup isolation, health,
+                                module event subscription, unified state/event count)
+=> 13/13 tests passed.
+
+## 2. Defects fixed in this round (root cause each)
+- schema_migration test segfaulted in static init: mkdtemp() was given a string
+  literal, but mkdtemp() writes random chars into the template, so it wrote to a
+  read-only page (SEGV_ACCERR). Fixed by passing a mutable char buffer.
+- plan() self-deadlocked: internal store_current_version() re-locked the same
+  non-recursive mutex that plan() held. Removed the duplicate lock (caller holds
+  the lock, documented).
+- ensure_migration_table() returned false: the CREATE TABLE SQL had a trailing
+  comma after the last column. Removed it.
+- Assertion-vacuous Release: tests were compiled with -DNDEBUG, which compiled
+  every assert() out, making the suite meaningless. Added -UNDEBUG for test
+  targets so assert() actually runs in Release builds.
+- Missing API declarations: ensure_migration_table()/apply_plan() were used by
+  tests but not declared in schema_migration.h. Declared them.
+- Migration engine never applied migrations: MigrationDefinition::migrate() was
+  a constant false stub. Added a store-provided std::function migrate_fn (default
+  no-op success) and wired EventStore/TaskStore/ObjectStore/QuestionStore to their
+  capability migrations operating directly on the migrated db via ctx.db.
+- Store migration registrations stored dangling pointers: the local MigrationDefinition
+  was destroyed before ensure_schema_migrated() ran. MigrationPlan now owns its
+  definitions by value; the registry stores copies; register_migrations copies values
+  into the registry, removing the dangling pointers.
+- Idempotency bug: store_current_version() used a LIKE pattern without wildcards, so
+  pending plans never became empty after applying (LIKE 'store:' matched nothing).
+  Added "%" wildcard.
+- runtime start() did not initialize/subscribe modules: start_modules() only
+  created modules. Now it Inits modules in order, isolates a failing init by emitting
+  a failed event, and subscribes healthy modules (enable_event_subscribing).
+- Runtime test global g_inject_init_fail leaked into later modules and shadowed the
+  base RunnableModule::name by the stub's private std::string. Fixed the test stub to
+  set the base name and inject failure by module name; adjusted the two event-count
+  assertions to match the documented unified-state event semantics.

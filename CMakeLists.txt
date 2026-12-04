@@ -13,6 +13,7 @@ enable_testing()
 
 add_subdirectory(src/loom-x11)
 add_subdirectory(src/loom-platform)
+add_subdirectory(src/loom-runtime)
 add_subdirectory(src/loom-desktop)
 add_subdirectory(src/loom-graphics)
 add_subdirectory(src/loom-task)

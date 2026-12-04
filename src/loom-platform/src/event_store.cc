@@ -29,16 +29,6 @@ bool column_exists(sqlite3* db, const char* table, const char* column) {
   return found;
 }
 
-void ensure_column(sqlite3* db, const char* table, const char* column,
-                   const char* definition) {
-  if (!column_exists(db, table, column)) {
-    const std::string sql =
-        std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " +
-        definition + ";";
-    sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
-  }
-}
-
 }  // namespace
 
 EventStore::~EventStore() { close(); }
@@ -80,6 +70,28 @@ bool EventStore::open(const std::string& path) {
                "CREATE INDEX IF NOT EXISTS loom_events_occurred_idx "
                "ON loom_events(occurred_at_ms DESC);",
                nullptr, nullptr, nullptr);
+  // ADR-004 version guard: register migration definitions and migrate up to
+  // the current schema version on open (capability increment only).
+  {
+    MigrationDefinition def;
+    def.store_name = "EventStore";
+    def.target_version = 2;
+    def.description = "event enrichment columns (observed/correlation/causation)";
+    def.migrate_fn = [](MigrationContext& ctx) {
+      ensure_column(ctx.db, "loom_events", "observed_at_ms",
+                    "INTEGER NOT NULL DEFAULT 0");
+      ensure_column(ctx.db, "loom_events", "correlation_id",
+                    "TEXT NOT NULL DEFAULT ''");
+      ensure_column(ctx.db, "loom_events", "causation_id",
+                    "TEXT NOT NULL DEFAULT ''");
+      return true;
+    };
+    std::vector<MigrationDefinition*> defs;
+    defs.push_back(&def);
+    register_migrations("EventStore", defs);
+    register_store("EventStore", *this);
+  }
+  ensure_schema_migrated("EventStore", db_);
   return true;
 }
 
@@ -181,6 +193,41 @@ const char* severity_to_text(const Severity& severity) {
     case Severity::Critical: return "critical";
   }
   return "info";
+}
+
+bool EventStore::migrate(MigrationContext& ctx) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr) {
+    return false;
+  }
+  // ADR-004 capability increment: ensure the event enrichment columns exist.
+  ensure_column(db_, "loom_events", "observed_at_ms", "INTEGER NOT NULL DEFAULT 0");
+  ensure_column(db_, "loom_events", "correlation_id", "TEXT NOT NULL DEFAULT ''");
+  ensure_column(db_, "loom_events", "causation_id", "TEXT NOT NULL DEFAULT ''");
+  return true;
+}
+
+bool EventStore::restore_backup(const std::string& backup_path) {
+  if (db_ == nullptr || path_.empty()) {
+    return false;
+  }
+  FILE* in = std::fopen(backup_path.c_str(), "rb");
+  if (in == nullptr) {
+    return false;
+  }
+  FILE* out = std::fopen(path_.c_str(), "wb");
+  if (out == nullptr) {
+    std::fclose(in);
+    return false;
+  }
+  char buffer[8192];
+  size_t n;
+  while ((n = std::fread(buffer, 1, sizeof(buffer), in)) > 0) {
+    std::fwrite(buffer, 1, n, out);
+  }
+  std::fclose(in);
+  std::fclose(out);
+  return true;
 }
 
 Severity severity_from_text(const char* text) {

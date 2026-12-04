@@ -4,6 +4,7 @@ find_package(Threads REQUIRED)
 
 add_library(loom-platform STATIC
   src/event_bus.cc
+  src/schema_migration.cc
   src/event_store.cc
   src/question_store.cc
   src/model_gateway.cc
