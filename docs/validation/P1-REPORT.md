@@ -19,3 +19,15 @@ Phase: P1-DESKTOP-FOUNDATION
 
 - `docs/validation/logs/p1-desktop.log`
 - `~/.loom/loom.log`
+
+## GLX Context Fix (P1.4 / fifth stage)
+
+- Fixed `query_glx_event()` so VSync capability queries request the exact
+  GLX GLXSYNC / GLX syncs capability event rather than always returning the
+  GLX_EXTENSIONS list; capability detection no longer unconditionally reports
+  supported.
+- Fixed `GLContext::resize()` so recreating a resized GLX context refreshes
+  depth-buffer/double-buffer/VSync capability flags, GL version/renderer
+  diagnostics, and keeps the GLX context state consistent after rebind.
+- Validation: `src/loom-graphics3d` builds cleanly; `test_graphics3d` passes;
+  full `ctest` passes 14/14.

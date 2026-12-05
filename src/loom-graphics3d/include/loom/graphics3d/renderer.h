@@ -1,0 +1,72 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "loom/graphics3d/camera.h"
+#include "loom/graphics3d/gl_context.h"
+#include "loom/graphics3d/scene.h"
+
+#include "loom/x11/display.h"
+
+#include <X11/Xlib.h>
+
+namespace loom::graphics3d {
+
+// Spatial renderer: owns the spatial view X11 window and a GLX context, and
+// renders the 3D scene (axes, ground grid, nodes, connections, selection
+// highlight) with a perspective camera (orbit/pan/zoom, mouse node selection).
+// The scene data comes from the shared Scene model (P1.5 unified views).
+class SpatialRenderer {
+ public:
+  SpatialRenderer();
+  ~SpatialRenderer();
+
+  SpatialRenderer(const SpatialRenderer&) = delete;
+  SpatialRenderer& operator=(const SpatialRenderer&) = delete;
+
+  // Creates the spatial view X11 window and the GLX context.
+  bool create(int width, int height, const std::string& title);
+
+  bool is_initialized() const { return initialized_; }
+
+  // Renders one frame using the supplied camera and scene. Uses the GLX
+  // context's current drawable.
+  bool render_frame(Camera& camera, Scene& scene);
+
+  void resize(int width, int height);
+
+  // Picks the node nearest to the projected screen point (NDC) and selects
+  // it; returns true on a valid pick.
+  bool pick_node(float ndc_x, float ndc_y);
+
+  // Capability / diagnostics.
+  GLContext& context() { return context_; }
+  const std::string& version_info() const { return version_info_; }
+  const std::string& renderer_info() const { return renderer_info_; }
+  bool depth_buffer_supported() { return context_.depth_buffer_supported(); }
+  bool double_buffer_supported() { return context_.double_buffer_supported(); }
+  bool vsync_supported() const { return context_.vsync_supported(); }
+
+  void release();
+
+ private:
+  void setup_gl_context();
+  void draw_frame(const Camera& camera, const Scene& scene);
+  void draw_axes(const Scene& scene);
+  void draw_grid(const Scene& scene);
+  void draw_nodes(const Scene& scene);
+  void draw_connections(const Scene& scene);
+
+  loom::x11::DisplayConnection display_;
+  Window window_ = 0;
+  bool initialized_ = false;
+  Scene scene_;
+  Camera camera_;
+  GLContext context_;
+  std::string version_info_;
+  std::string renderer_info_;
+};
+
+}  // namespace loom::graphics3d

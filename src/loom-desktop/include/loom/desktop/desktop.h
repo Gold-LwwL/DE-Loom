@@ -9,6 +9,8 @@
 #include "loom/graphics/roles.h"
 #include "loom/x11/display.h"
 #include "loom/x11/window.h"
+#include "loom/x11/wm.h"
+#include "loom/x11/embedding.h"
 
 #include <atomic>
 #include <memory>
@@ -26,6 +28,9 @@ struct LayoutContainer {
   Window window = None;
   std::string name;
   bool visible = true;
+  // Desired geometry computed by the layout engine (updated on resize /
+  // ConfigureNotify / display change), used to sync the X11 child window.
+  int x = 0, y = 0, w = 0, h = 0;
 };
 
 // Loom desktop: unified desktop main window + basic layout containers +
@@ -61,6 +66,43 @@ class LoomDesktop {
   // Pumps the main window event loop forever (interactive mode).
   void pump_forever();
 
+  // Display-change / rebuild safety: destroys the layout region child
+  // windows so no X11 resources leak after a monitor change or main window
+  // rebuild (each container is RAII-owned).
+  void destroy_layout_containers();
+
+  // Sizes all layout region child windows to their current layout-engine
+  // rects (required after window resize / display change / configure).
+  void sync_layout_children();
+
+  // Sizes the embedded application host and refreshes its embedded apps
+  // (reparent/resize sync) when the central region changes geometry.
+  void sync_embedded_applications();
+
+  // Layout profile (P1.2): saves/restores region sizes and visibility.
+  void save_layout_profile(const std::string& path);
+  bool load_layout_profile(const std::string& path);
+  // Restores a previously collapsed/expanded region from the saved layout.
+  bool restore_layout_region(const std::string& name);
+  bool adjust_layout_region(const std::string& name, int size);
+
+  // Diagnostics (acceptance evidence): WM capability detection, main
+  // window geometry, fullscreen state and monitor information.
+  const x11::WmInfo& wm_info() const { return wm_info_; }
+  const x11::WindowGeometry& main_window_geometry() const { return main_geometry_; }
+  std::string fullscreen_state() const;
+  const std::vector<graphics::MonitorInfo>& monitor_outputs() const {
+    return monitors_.outputs();
+  }
+
+  // Applies the fullscreen mode to the main window (geometry, override-redirect
+  // state, pointer focus).
+  void apply_fullscreen_mode();
+
+  // Reconciles the main window geometry with a monitor output change.
+  void resize_main_for_display_change(const graphics::Monitors::ScanResult& result,
+                                      bool primary_changed);
+
   EmbeddingPolicy& embedding_policy() { return policy_; }
 
   const std::string& title() const { return title_; }
@@ -68,6 +110,12 @@ class LoomDesktop {
   // Diagnostic access to layout containers by index (0=header, 1=navigation,
   // 2=central, 3=context, 4=timeline).
   const LayoutContainer& container(int index) const { return layout_[index]; }
+
+  // Embedded application target windows currently owned by the central host
+  // (matched by launched PID); used to keep embedded apps resized/reattached
+  // when the central region geometry changes (P1.3/P1.2).
+  std::vector<uint64_t> embedded_targets() const { return embedded_targets_; }
+  void set_embedded_target(uint64_t target) { embedded_targets_.push_back(target); }
 
   // Optional logger set by the bootstrap; used for diagnostics.
   Logging* logger() { return logger_; }
@@ -88,11 +136,32 @@ class LoomDesktop {
   LayoutContainer layout_[5];  // header, navigation, central, context, timeline
   EmbeddingPolicy policy_;
   Logging* logger_ = nullptr;
+  x11::WmInfo wm_info_;
 
   // Ownership of the unified desktop main window (keeps it alive for the
   // whole desktop lifetime).
   std::unique_ptr<x11::BasicWindow> main_window_;
   Window main_window_id_ = None;
+
+  // Tracked geometry of the main window (for configure/display change
+  // sync) and fullscreen request state.
+  int tracked_main_w_ = 0;
+  int tracked_main_h_ = 0;
+  int main_full_screen_w_ = 0;
+  int main_full_screen_h_ = 0;
+  bool fullscreen_active_ = false;
+  // Fullscreen mode: "auto" (default: fullscreen when no EWMH WM),
+  // "fullscreen" (always fullscreen, override-redirect when no WM),
+  // "widget" (never fullscreen: widget-sized to monitor geometry).
+  std::string fullscreen_mode_ = "auto";
+
+  // Tracked geometry of the main window (for configure/display change
+  // sync).
+  x11::WindowGeometry main_geometry_;
+
+  // Embedded application target window ids (ownership tracked for safe
+  // teardown; only PIDs are signalled on cleanup_own()).
+  std::vector<uint64_t> embedded_targets_;
 
   // P2 graphics layer.
   graphics::LayoutEngine layout_engine_;

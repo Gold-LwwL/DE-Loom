@@ -4,6 +4,7 @@ add_library(loom-x11 STATIC
   src/display.cc
   src/window.cc
   src/embedding.cc
+  src/wm.cc
 )
 
 target_include_directories(loom-x11 PUBLIC

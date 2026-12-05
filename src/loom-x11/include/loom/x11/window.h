@@ -11,7 +11,7 @@ namespace loom::x11 {
 class BasicWindow {
  public:
   BasicWindow(DisplayConnection& display, int width, int height,
-              const std::string& title);
+              const std::string& title, bool override_redirect = false);
   ~BasicWindow();
 
   BasicWindow(const BasicWindow&) = delete;

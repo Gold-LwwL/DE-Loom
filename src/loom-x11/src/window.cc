@@ -9,7 +9,7 @@
 namespace loom::x11 {
 
 BasicWindow::BasicWindow(DisplayConnection& display, int width, int height,
-                         const std::string& title)
+                         const std::string& title, bool override_redirect)
     : display_(display) {
   Display* dpy = display_.display();
   int screen = display_.screen();
@@ -17,10 +17,15 @@ BasicWindow::BasicWindow(DisplayConnection& display, int width, int height,
   XSetWindowAttributes attrs = {};
   attrs.background_pixel = BlackPixel(dpy, screen);
   attrs.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask;
+  if (override_redirect) {
+    // Pointer-control-only fullscreen mapping: the window covers the whole
+    // screen (work area) and inherits no pointer, children are normal.
+    attrs.override_redirect = True;
+  }
 
   window_ = XCreateWindow(dpy, DefaultRootWindow(dpy), 0, 0, width, height, 0,
                           CopyFromParent, InputOutput, CopyFromParent,
-                          CWEventMask | CWBackPixel, &attrs);
+                          CWEventMask | CWBackPixel | CWOverrideRedirect, &attrs);
   if (window_ == None) {
     std::fprintf(stderr, "loom-x11: XCreateWindow failed\n");
     throw std::runtime_error("XCreateWindow failed");
