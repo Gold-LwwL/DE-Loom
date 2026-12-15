@@ -29,11 +29,21 @@ class SpatialRenderer {
   // Creates the spatial view X11 window and the GLX context.
   bool create(int width, int height, const std::string& title);
 
+  // Creates a spatial view as a child of an existing window while reusing the
+  // caller's X connection. Used by the desktop region layout so no second X
+  // client connection is opened.
+  bool create_child(loom::x11::DisplayConnection& display, Window parent,
+                    int width, int height, const std::string& title);
+
   bool is_initialized() const { return initialized_; }
 
   // Renders one frame using the supplied camera and scene. Uses the GLX
   // context's current drawable.
   bool render_frame(Camera& camera, Scene& scene);
+
+  // Installs an RGBA texture drawn as a screen-space HUD (region label).
+  // The bytes are copied and uploaded lazily on the next render frame.
+  void set_hud_texture(const uint8_t* rgba, int width, int height);
 
   void resize(int width, int height);
 
@@ -43,6 +53,9 @@ class SpatialRenderer {
 
   // Capability / diagnostics.
   GLContext& context() { return context_; }
+  Window window() const { return window_; }
+  Scene& scene() { return scene_; }
+  Camera& camera() { return camera_; }
   const std::string& version_info() const { return version_info_; }
   const std::string& renderer_info() const { return renderer_info_; }
   bool depth_buffer_supported() { return context_.depth_buffer_supported(); }
@@ -58,10 +71,26 @@ class SpatialRenderer {
   void draw_grid(const Scene& scene);
   void draw_nodes(const Scene& scene);
   void draw_connections(const Scene& scene);
+  void draw_cube(const ObjectSpec& spec);
+  void draw_floor(const Scene& scene);
+  void draw_hud(int width, int height);
+  bool upload_hud_texture();
+
+  loom::x11::DisplayConnection& active_display();
+
+  loom::x11::DisplayConnection* external_display_ = nullptr;
+  Colormap colormap_ = None;
+  GLuint hud_texture_ = 0;
+  std::vector<uint8_t> hud_data_;
+  int hud_width_ = 0;
+  int hud_height_ = 0;
+  int hud_target_height_ = 20;
+  bool hud_dirty_ = false;
 
   loom::x11::DisplayConnection display_;
   Window window_ = 0;
   bool initialized_ = false;
+  bool owns_window_ = false;
   Scene scene_;
   Camera camera_;
   GLContext context_;

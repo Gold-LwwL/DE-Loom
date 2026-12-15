@@ -33,6 +33,9 @@ class Camera {
   void zoom(double factor);
   void look_at(double eye_x, double eye_y, double eye_z);
 
+  void set_aspect(float aspect);
+  void set_fov_deg(float fov_deg);
+
   float fov_deg() const { return fov_deg_; }
   float aspect() const { return aspect_; }
 

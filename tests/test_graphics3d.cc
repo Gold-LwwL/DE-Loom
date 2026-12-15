@@ -27,9 +27,9 @@ void test_camera_math() {
   // Perspective matrix carries the expected GL signs for a 60fov/1.0 aspect.
   const Matrix4 proj = loom::graphics3d::perspective(60.0f, 1.0f, 0.1f, 100.0f);
   assert(proj.m[5] > 0.0f);
-  assert(proj.m[10] > 0.0f);
+  assert(proj.m[10] < 0.0f);
   assert(proj.m[11] < 0.0f);
-  assert(proj.m[14] > 0.0f);
+  assert(proj.m[14] < 0.0f);
 
   // LookAt view matrix is not identity when the camera sits above the origin.
   const float eye[3] = {0, 0, 5};
@@ -52,6 +52,14 @@ void test_camera_math() {
   const float* proj_buf = cam.projection_buffer().data();
   assert(proj_buf != nullptr);
   assert(proj_buf[11] < 0.0f);
+  assert(proj_buf[10] < 0.0f);
+  assert(proj_buf[14] < 0.0f);
+
+  // Aspect ratio changes the horizontal focal term and therefore projection.
+  const float focal_before = cam.projection_buffer()[0];
+  cam.set_aspect(2.0f);
+  cam.update_projection();
+  assert(cam.projection_buffer()[0] < focal_before);
 
   // Orbit changes the view buffer.
   float before[kMatrixCount];

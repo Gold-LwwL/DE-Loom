@@ -51,9 +51,19 @@ class GLContext {
   // Releases GLX/GL resources (context and current drawable).
   void release();
 
+  // Binds the stored drawable to this context. Must be called before any GL
+  // command that targets this context (multiple panels share one X connection).
+  bool make_current();
+
+  // Swaps when the selected visual is double buffered; otherwise flushes.
+  bool swap_buffers();
+
+  Window window() const { return window_; }
+
  private:
-  bool setup_context(loom::x11::DisplayConnection& display, Window window);
+  bool setup_context(loom::x11::DisplayConnection& display);
   bool setup_sync_capabilities();
+  std::string query_version_info() const;
   bool glx_bind(loom::x11::DisplayConnection& display, Window window);
   void release_current();
 
@@ -69,6 +79,9 @@ class GLContext {
   std::string renderer_info_;
   void* context_ = nullptr;
   GLXContext glx_context_ = nullptr;
+  GLXDrawable drawable_ = 0;
+  int width_ = 0;
+  int height_ = 0;
 };
 
 }  // namespace loom::graphics3d
