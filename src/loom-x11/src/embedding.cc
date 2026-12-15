@@ -138,15 +138,33 @@ bool ReparentEngine::attach(Window host_window, Window client_window) {
 
   WindowGeometry host = get_window_geometry(display_, host_window);
 
-  // Unmap the client, reparent into the host, then remap and size it.
-  XUnmapWindow(dpy, client_window);
-  XSync(dpy, False);
-
-  // Xlib Status: nonzero = success, zero = failure.
-  if (XReparentWindow(dpy, client_window, host_window, 0, 0) == 0) {
-    return false;
+  // If the client is already embedded in this host, keep the existing
+  // parent/link state and only apply the new geometry. Re-running
+  // unmap/reparent/map can make toolkit clients restore their previous
+  // program-specified size instead of accepting the host geometry.
+  Window query_root = None;
+  Window query_parent = None;
+  Window* query_children = nullptr;
+  unsigned int query_child_count = 0;
+  XQueryTree(dpy, client_window, &query_root, &query_parent,
+             &query_children, &query_child_count);
+  const bool already_child =
+      query_parent == host_window && query_root == DefaultRootWindow(dpy);
+  if (query_children != nullptr) {
+    XFree(query_children);
   }
-  XMapWindow(dpy, client_window);
+
+  if (!already_child) {
+    // Unmap the client, reparent into the host, then remap and size it.
+    XUnmapWindow(dpy, client_window);
+    XSync(dpy, False);
+
+    // Xlib Status: nonzero = success, zero = failure.
+    if (XReparentWindow(dpy, client_window, host_window, 0, 0) == 0) {
+      return false;
+    }
+    XMapWindow(dpy, client_window);
+  }
 
   // Size the client to match the host geometry.
   XWindowChanges changes;
@@ -177,6 +195,38 @@ bool ReparentEngine::detach(Window client_window, int x, int y,
   Window root = DefaultRootWindow(dpy);
   // Move the client back to the root (temporary parent is the display root).
   if (XReparentWindow(dpy, client_window, root, x, y) == 0) {
+    return false;
+  }
+  XMapWindow(dpy, client_window);
+  XSync(dpy, False);
+  return true;
+}
+
+bool ReparentEngine::detach_to_root(Window client_window) {
+  Display* dpy = display_.display();
+  if (client_window == None) {
+    return false;
+  }
+
+  XWindowAttributes attrs;
+  // XGetWindowAttributes returns nonzero on success; 0 on failure.
+  if (XGetWindowAttributes(dpy, client_window, &attrs) != 0) {
+    // Window already gone; nothing to move back.
+    return false;
+  }
+
+  Window root = DefaultRootWindow(dpy);
+  Window ret = None;
+  Window parent = None;
+  Window* children = nullptr;
+  unsigned int nchildren = 0;
+  XQueryTree(dpy, client_window, &ret, &parent, &children, &nchildren);
+  if (children != nullptr) {
+    XFree(children);
+  }
+
+  // Move the client back to the root, preserving its current geometry.
+  if (XReparentWindow(dpy, client_window, root, attrs.x, attrs.y) == 0) {
     return false;
   }
   XMapWindow(dpy, client_window);

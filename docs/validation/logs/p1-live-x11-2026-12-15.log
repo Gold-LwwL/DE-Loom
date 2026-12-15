@@ -1,0 +1,72 @@
+P1 真实 X11 会话验收（2026-12-15）
+================================
+
+环境
+----
+DISPLAY=:0
+Xorg 11.0 / vendor release 12101026
+1920x1080 @ 96dpi，单输出 HDMI-1 1920x1080+0+0，primary=1，60Hz
+无 EWMH 窗口管理器（_NET_SUPPORTING_WM_CHECK 不存在）
+可用工具：xterm、emacs、mpv、xwininfo、xprop、scrot、XTest
+
+启动
+----
+env DISPLAY=:0 LOOM_DISPLAY=<unique> LOOM_LOG_DIR=<run-dir> \
+  build/tools/loom-desktop --close-after-ms <ms>
+退出状态：0
+日志结尾：shutdown: cleaned_own_processes=1 / clean exit
+
+初始窗口树（xwininfo -root -tree）
+---------------------------------
+0xc00001 "loom": 1920x1080+0+0
+  0xc00006 timeline   1920x200+0+880
+  0xc00005 context    280x850+1640+30
+  0xc00004 central    1480x850+160+30
+    0xe0000c "xterm": ("xterm" "XTerm") 1480x850+0+0
+  0xc00003 navigation 160x850+0+30
+  0xc00002 header     1920x30+0+0
+XGetInputFocus: focus=0xe0000c revert=2（嵌入 xterm）
+
+外部 resize 验收
+----------------
+探针：XConfigureWindow(main, 1200, 800) -> rc=1（Xlib Status 成功为非 0）
+调整后窗口树：
+  main loom 1200x800+0+0
+  timeline 1200x200+0+600
+  context  280x570+920+30
+  central  760x570+160+30
+    xterm  760x570+0+0
+  navigation 160x570+0+30
+  header   1200x30+0+0
+日志：configure notify: main window 1200x800 layout sync
+      central region 760x570 at +160+30; embedded apps synced
+截图：docs/validation/logs/p1-live-x11-2026-12-15-resize.png
+
+键盘输入
+--------
+XTest 向焦点窗口发送 `echo loomok
+`
+xterm 回显命令并输出 `loomok`
+截图：docs/validation/logs/p1-live-x11-2026-12-15-typing.png
+
+关闭清理
+--------
+--close-after-ms 到期后：退出码 0
+进程检查：loom-desktop 与其 fork 的 xterm 均不存在
+窗口检查：xwininfo -name <unique> -> No window with name ... exists
+日志：cleaned_own_processes=1 / clean exit
+
+自动化
+------
+ctest --test-dir build --output-on-failure
+100% tests passed, 0 tests failed out of 20
+
+DISPLAY=:0 ctest --test-dir build --output-on-failure
+100% tests passed, 0 tests failed out of 20
+（真实 X11 下 desktop_bootstrap/desktop_integration/x11_basic_window/
+x11_reparent 实际执行；x11_input_focus 因 XMODIFIERS 未配置干净跳过，
+Fcitx5 候选窗仍为 NOT VERIFIED。）
+
+未验证项
+--------
+EWMH WM 降级路径、RandR 分辨率/热插拔、Emacs/mpv、Fcitx5 候选窗、视频撕裂观测。

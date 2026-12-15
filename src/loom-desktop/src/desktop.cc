@@ -10,6 +10,8 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +30,12 @@ namespace {
 
 constexpr const char* kLayoutNames[5] = {"header", "navigation", "central",
                                           "context", "timeline"};
+
+// The layout containers use the unified names above, while the LayoutEngine
+// stores its rectangles under structural names (top/left/center/right/bottom).
+// Engine lookups must use the structural names; only the model lookup maps.
+constexpr const char* kEngineRegionNames[5] = {"top", "left", "center", "right",
+                                                "bottom"};
 
 // Monitor scan period (seconds).
 constexpr int kMonitorScanIntervalSeconds = 3;
@@ -61,6 +69,15 @@ LoomDesktop::LoomDesktop(const DesktopConfig& config, Logging* logger)
     } else {
       fullscreen_mode_ = "auto";
     }
+  }
+  // auto mode: per design docs, geometric fullscreen is used only when there
+  // is no EWMH-aware window manager (no-WM startx sessions); when an EWMH-aware
+  // WM/compositor is present, fall back to widget mode (plain mapped client
+  // sized to the monitor). Forcing the main window through a geometry configure
+  // under such a WM can be rejected, and the failed configure then cascades to
+  // embedded-app rendering (invalid pixmap -> BadDrawable -> segfault).
+  if (fullscreen_mode_ == "auto" && wm_info_.ewmh_supported_) {
+    fullscreen_mode_ = "widget";
   }
   logger_ = logger;
 }
@@ -103,9 +120,11 @@ void LoomDesktop::apply_fullscreen_mode() {
     changes.height = target_h;
     changes.border_width = 0;
     if (XConfigureWindow(dpy, main_window_id_, CWWidth | CWHeight | CWBorderWidth,
-                         &changes) != 0) {
+                         &changes) == 0) {
       if (logger_) {
-        logger_->warn("widget mode: main window configure failed");
+        logger_->warn(std::string("widget mode: main window configure failed "
+                                   "(x error serial=") +
+                      std::to_string(x11::last_x_error_serial()));
       }
     }
     main_geometry_ = {0, 0, target_w, target_h};
@@ -131,7 +150,7 @@ void LoomDesktop::apply_fullscreen_mode() {
   changes.height = target_h;
   changes.border_width = 0;
   if (XConfigureWindow(dpy, main_window_id_, CWWidth | CWHeight | CWBorderWidth,
-                       &changes) != 0) {
+                       &changes) == 0) {
     if (logger_) {
       logger_->warn("fullscreen mode: main window configure failed");
     }
@@ -153,7 +172,14 @@ void LoomDesktop::create_layout() {
   Display* dpy = display_.display();
   int screen = display_.screen();
   // A main window rebuild resets embedded targets so no stale reattach uses
-  // destroyed X11 resources.
+  // destroyed X11 resources. First detach any tracked embedded target back to
+  // the root (abnormal exit / window replaced) so no stale child remains.
+  for (uint64_t target : embedded_targets_) {
+    if (target != None) {
+      loom::x11::ReparentEngine reparent(display_);
+      reparent.detach_to_root(target);
+    }
+  }
   embedded_targets_.clear();
 
   // Scan the display for the primary monitor (real geometry, no fixed
@@ -180,23 +206,13 @@ void LoomDesktop::create_layout() {
 
   // Unified desktop main window (single unified desktop per docs/04). Owned
   // for the whole desktop lifetime so it is never destroyed mid-desktop.
-  // Fullscreen mapping decision (P1.1, docs/04/05): use the pointer-control
-  // override-redirect mapping only when there is no EWMH-aware window manager
-  // at all (startx sessions). With a WM_CM, the correct EWMH mechanism
-  // (XCHI_BASE_REDIRECT) is applied later in apply_fullscreen_mode; with a
-  // classic window manager the window stays ordinary (fullscreen is managed
-  // by the WM, never via raw override). Never use a fixed 1920x1080.
-  bool has_ewmh_manager = wm_info_.supports_window_management();
+  // Fullscreen is always applied as an ordinary mapped window sized to the
+  // monitor area (geometry configure + border_width=0 + pointer focus), never
+  // via override-redirect: override-redirect windows reject geometry
+  // configure (Xlib BadMatch) and would only fake fullscreen, which the
+  // requirements forbid. The result works identically in classic WM and
+  // startx/no-WM sessions. Never use a fixed 1920x1080.
   bool fullscreen_override = false;
-  if (fullscreen_mode_ == "widget") {
-    fullscreen_override = false;
-  } else if (fullscreen_mode_ == "fullscreen") {
-    fullscreen_override = !has_ewmh_manager;
-  } else {
-    // auto: fullscreen only when there is no EWMH-aware window manager
-    // (startx session).
-    fullscreen_override = !has_ewmh_manager;
-  }
   main_window_ = std::make_unique<loom::x11::BasicWindow>(display_, screen_w,
                                                           screen_h, title_,
                                                           fullscreen_override);
@@ -277,10 +293,11 @@ void LoomDesktop::sync_layout_children() {
     if (container.w <= 0 || container.h <= 0) {
       continue;
     }
-    if (layout_engine_.find(kLayoutNames[i]) == nullptr) {
+    if (layout_engine_.find(kEngineRegionNames[i]) == nullptr) {
       continue;
     }
-    const graphics::RegionRect& rect = *layout_engine_.find(kLayoutNames[i]);
+    const graphics::RegionRect& rect =
+        *layout_engine_.find(kEngineRegionNames[i]);
     if (rect.w != container.w || rect.h != container.h || rect.x != container.x ||
         rect.y != container.y) {
       // X11 resource safety: keep region child windows in sync with the
@@ -288,14 +305,14 @@ void LoomDesktop::sync_layout_children() {
       XWindowChanges changes;
       changes.width = static_cast<int>(rect.w);
       changes.height = static_cast<int>(rect.h);
-      if (XConfigureWindow(dpy, container.window, CWWidth | CWHeight, &changes) != 0) {
+      if (XConfigureWindow(dpy, container.window, CWWidth | CWHeight, &changes) == 0) {
           if (logger_) {
             logger_->warn(std::string("layout child sync failed: ") + kLayoutNames[i]);
           }
       }
       // Move the child (a child of the main window) to the layout rect.
       if (XMoveWindow(dpy, container.window, static_cast<int>(rect.x),
-                      static_cast<int>(rect.y)) != 0) {
+                      static_cast<int>(rect.y)) == 0) {
         if (logger_) {
           logger_->warn(std::string("layout child move failed: ") + kLayoutNames[i]);
         }
@@ -310,6 +327,16 @@ void LoomDesktop::sync_layout_children() {
 
 void LoomDesktop::destroy_layout_containers() {
   Display* dpy = display_.display();
+  // Embedded targets owned by the central container are detached back to the
+  // root before the containers are destroyed, so no stale child remains.
+  for (uint64_t target : embedded_targets_) {
+    if (target != None) {
+      loom::x11::ReparentEngine reparent(display_);
+      reparent.detach_to_root(target);
+    }
+  }
+  // Destroy the layout region child windows (X11 resource safety: these are
+  // desktop-owned; no other module references them after this call).
   for (int i = 0; i < 5; ++i) {
     const LayoutContainer& container = layout_[i];
     if (container.window != None) {
@@ -320,7 +347,6 @@ void LoomDesktop::destroy_layout_containers() {
   for (int i = 0; i < 5; ++i) {
     layout_[i].window = None;
   }
-  // Embedded targets owned by the central container are gone with it.
   embedded_targets_.clear();
 }
 
@@ -344,8 +370,21 @@ bool LoomDesktop::load_layout_profile(const std::string& path) {
   return true;
 }
 
+namespace {
+
+std::string engine_region_name(const std::string& name) {
+  for (int i = 0; i < 5; ++i) {
+    if (name == kLayoutNames[i]) {
+      return kEngineRegionNames[i];
+    }
+  }
+  return name;
+}
+
+}  // namespace
+
 bool LoomDesktop::restore_layout_region(const std::string& name) {
-  if (!layout_engine_.restore_region(name)) {
+  if (!layout_engine_.restore_region(engine_region_name(name))) {
     return false;
   }
   layout_engine_.resize(tracked_main_w_, tracked_main_h_);
@@ -354,7 +393,7 @@ bool LoomDesktop::restore_layout_region(const std::string& name) {
 }
 
 bool LoomDesktop::adjust_layout_region(const std::string& name, int size) {
-  if (!layout_engine_.adjust_region(name, size)) {
+  if (!layout_engine_.adjust_region(engine_region_name(name), size)) {
     return false;
   }
   layout_engine_.resize(tracked_main_w_, tracked_main_h_);
@@ -367,9 +406,17 @@ void LoomDesktop::sync_embedded_applications() {
   if (layout_[kCentralIndex].window == None) {
     return;
   }
-  const graphics::RegionRect& rect =
-      *layout_engine_.find(kLayoutNames[kCentralIndex]);
-  if (rect.w <= 0 || rect.h <= 0) {
+  // LayoutEngine::find may return nullptr when the engine has no rectangle
+  // for the name (e.g. an unexpected/empty layout state); guard the
+  // dereference (P0-D refactor must not dereference a possibly-null find
+  // result) before using the central region geometry.
+  const graphics::RegionRect* rect =
+      layout_engine_.find(kEngineRegionNames[kCentralIndex]);
+  if (rect == nullptr) {
+    return;
+  }
+  const graphics::RegionRect& rect_ref = *rect;
+  if (rect_ref.w <= 0 || rect_ref.h <= 0) {
     return;
   }
 
@@ -377,30 +424,32 @@ void LoomDesktop::sync_embedded_applications() {
   // to the new rect (X11 resource safety: only configure, never destroy) and
   // keep any embedded target window sized to the host.
   LayoutContainer& central = layout_[kCentralIndex];
-  if (central.w == rect.w && central.h == rect.h && central.x == rect.x &&
-      central.y == rect.y) {
-    return;
-  }
-  XWindowChanges changes;
-  changes.width = static_cast<int>(rect.w);
-  changes.height = static_cast<int>(rect.h);
-  if (XConfigureWindow(dpy, central.window, CWWidth | CWHeight, &changes) != 0) {
-    if (logger_) {
-      logger_->warn(std::string("central host resize failed: ") +
-                    kLayoutNames[kCentralIndex]);
+  const bool central_geometry_changed =
+      central.w != rect_ref.w || central.h != rect_ref.h ||
+      central.x != rect_ref.x || central.y != rect_ref.y;
+  if (central_geometry_changed) {
+    XWindowChanges changes;
+    changes.width = static_cast<int>(rect_ref.w);
+    changes.height = static_cast<int>(rect_ref.h);
+    if (XConfigureWindow(dpy, central.window, CWWidth | CWHeight, &changes) ==
+        0) {
+      if (logger_) {
+        logger_->warn(std::string("central host resize failed: ") +
+                      kLayoutNames[kCentralIndex]);
+      }
     }
-  }
-  if (XMoveWindow(dpy, central.window, static_cast<int>(rect.x),
-                  static_cast<int>(rect.y)) != 0) {
-    if (logger_) {
-      logger_->warn(std::string("central host move failed: ") +
-                    kLayoutNames[kCentralIndex]);
+    if (XMoveWindow(dpy, central.window, static_cast<int>(rect_ref.x),
+                    static_cast<int>(rect_ref.y)) == 0) {
+      if (logger_) {
+        logger_->warn(std::string("central host move failed: ") +
+                      kLayoutNames[kCentralIndex]);
+      }
     }
+    central.x = rect_ref.x;
+    central.y = rect_ref.y;
+    central.w = rect_ref.w;
+    central.h = rect_ref.h;
   }
-  central.x = rect.x;
-  central.y = rect.y;
-  central.w = rect.w;
-  central.h = rect.h;
 
   // Re-attach/resize any embedded target that is still a child of the
   // central container (embedded apps follow the central region, P1.3/P1.2).
@@ -420,6 +469,20 @@ void LoomDesktop::sync_embedded_applications() {
         XFree(children);
       }
       if (!still_child) {
+        // Application exited abnormally or its window was replaced: detach the
+        // target back to the root so no stale child / owned id remains under
+        // the central container (P0-C requirement 10).
+        loom::x11::ReparentEngine reparent(display_);
+        reparent.detach_to_root(target);
+        const std::size_t idx =
+            std::find(embedded_targets_.begin(), embedded_targets_.end(),
+                      target) - embedded_targets_.begin();
+        if (idx == embedded_targets_.size()) {
+          // target was not tracked (already cleaned elsewhere); nothing to do.
+        } else {
+          embedded_targets_.erase(embedded_targets_.begin() + idx,
+                                  embedded_targets_.begin() + idx + 1);
+        }
         continue;
       }
       loom::x11::ReparentEngine reparent(display_);
@@ -435,7 +498,7 @@ void LoomDesktop::sync_embedded_applications() {
     char line[160];
     std::snprintf(line, sizeof(line),
                   "central region %dx%d at +%d+%d; embedded apps synced",
-                  rect.w, rect.h, rect.x, rect.y);
+                  rect_ref.w, rect_ref.h, rect_ref.x, rect_ref.y);
     logger_->info(line);
   }
 }
@@ -466,7 +529,7 @@ void LoomDesktop::resize_main_for_display_change(
   changes.height = new_h;
   changes.border_width = 0;
   if (XConfigureWindow(dpy, main_window_id_, CWWidth | CWHeight | CWBorderWidth,
-                       &changes) != 0) {
+                       &changes) == 0) {
     if (logger_) {
       logger_->warn("display change: main window configure failed");
     }
@@ -493,15 +556,27 @@ void LoomDesktop::embed_xterm(bool force) {
   if (!force) {
     return;
   }
+  embed_application("xterm");
+}
+
+// Launches an application by label (e.g. "xterm", "emacs", ...) and
+// reparents its window into the central application host container. The
+// launch command comes from the label itself (the application is started
+// with that program name). This is event-driven instance-level management:
+// no fixed delay, no first-match matching of arbitrary windows (P0-C).
+// Discovery uses precise PID matching by the launched process; on failure the
+// application is simply not tracked. Launched processes are always
+// registered for safe teardown on exit via EmbeddingPolicy.
+void LoomDesktop::embed_application(const std::string& label) {
   Display* dpy = display_.display();
 
   pid_t pid = fork();
   if (pid == 0) {
-    execlp("xterm", "xterm", nullptr);
+    execlp(label.c_str(), label.c_str(), nullptr);
     _exit(127);
   }
   if (logger_) {
-    logger_->info("embedded application xterm launched (pid=" +
+    logger_->info("embedded application " + label + " launched (pid=" +
                   std::to_string(pid) + ")");
   }
 
@@ -567,10 +642,10 @@ void LoomDesktop::embed_xterm(bool force) {
   if (!target_found) {
     if (logger_) {
       if (process_alive != 0) {
-        logger_->warn("xterm window not found after retry (pid=" +
+        logger_->warn(label + " window not found after retry (pid=" +
                       std::to_string(pid) + "); startup failed, no embed");
       } else {
-        logger_->warn("xterm process exited before window appeared (pid=" +
+        logger_->warn(label + " process exited before window appeared (pid=" +
                       std::to_string(pid) + "); startup failed, no embed");
       }
     }
@@ -581,7 +656,7 @@ void LoomDesktop::embed_xterm(bool force) {
   bool ok = reparent.attach(layout_[kCentralIndex].window, target);
   if (!ok) {
     if (logger_) {
-      logger_->warn("reparent xterm into central container failed");
+      logger_->warn("reparent " + label + " into central container failed");
     }
     return;
   }
@@ -640,15 +715,15 @@ void LoomDesktop::embed_xterm(bool force) {
     }
   }
 
-  policy_.register_started("xterm", pid);
+  policy_.register_started(label, pid);
   // Track the embedded target window so central geometry changes re-parent
   // / resize it safely (P1.2/P1.3).
   set_embedded_target(static_cast<uint64_t>(target));
   if (logger_) {
     char line[160];
     std::snprintf(line, sizeof(line),
-                  "xterm embedded under central container (id=0x%lx)",
-                  static_cast<unsigned long>(target));
+                  "%s embedded under central container (id=0x%lx)",
+                  label.c_str(), static_cast<unsigned long>(target));
     logger_->info(line);
   }
 }
@@ -705,16 +780,29 @@ void LoomDesktop::init_graphics() {
         }
       }
       // Monitor change / resolution change: keep the desktop geometry and
-      // layout consistent (P1.1/P1.2).
-      bool primary_changed = false;
-      for (const auto& out : result.outputs) {
-        if (out.primary) {
-          primary_changed = true;
-          break;
+      // layout consistent (P1.1/P1.2). The monitor thread records the result
+      // and signals the UI loop; the UI loop applies the reconciliation so the
+      // layout model is only touched on the UI thread (P0-D, avoids a
+      // shared-layout race with the render/sync threads).
+      bool geometry_changed = result.added.size() != 0 ||
+                              result.removed.size() != 0 ||
+                              result.outputs.size() != last_monitor_scan_outputs_.size();
+      if (!geometry_changed) {
+        for (std::size_t i = 0; i < result.outputs.size(); ++i) {
+          const graphics::MonitorInfo& prev = last_monitor_scan_outputs_[i];
+          const graphics::MonitorInfo& curr = result.outputs[i];
+          if (prev.name != curr.name || prev.x != curr.x ||
+              prev.y != curr.y || prev.w != curr.w ||
+              prev.h != curr.h || prev.refresh_hz != curr.refresh_hz ||
+              prev.primary != curr.primary) {
+            geometry_changed = true;
+            break;
+          }
         }
       }
-      if (primary_changed) {
-        resize_main_for_display_change(result, true);
+      if (geometry_changed) {
+        last_monitor_scan_outputs_ = result.outputs;
+        store_display_scan(result, true);
       }
       std::this_thread::sleep_for(std::chrono::seconds(kMonitorScanIntervalSeconds));
     }
@@ -729,6 +817,105 @@ void LoomDesktop::init_graphics() {
   }
 }
 
+void LoomDesktop::store_display_scan(const graphics::Monitors::ScanResult& result,
+                                       bool primary_changed) {
+  scan_mutex_.lock();
+  latest_scan_ = result;
+  display_change_pending_ = primary_changed;
+  scan_mutex_.unlock();
+}
+
+void LoomDesktop::apply_pending_display_change() {
+  scan_mutex_.lock();
+  const bool pending = display_change_pending_;
+  scan_mutex_.unlock();
+  if (!pending) {
+    return;
+  }
+  display_change_pending_ = false;
+  const graphics::Monitors::ScanResult result = latest_scan_;
+  resize_main_for_display_change(result, true);
+}
+
+void LoomDesktop::revert_fullscreen() {
+  // Releases the current fullscreen mapping (WM_UNMAPPING / UnmapNotify):
+  // clear fullscreen state, keep geometry, restore pointer focus to the main
+  // window (P0-A).
+  fullscreen_active_ = false;
+  Display* dpy = display_.display();
+  XSetInputFocus(dpy, main_window_id_, RevertToParent, CurrentTime);
+  XSync(dpy, False);
+  if (logger_) {
+    logger_->info(
+        "fullscreen released (WM_UNMAPPING/UnmapNotify); mapping reverted");
+  }
+}
+
+bool LoomDesktop::handle_main_window_event(XEvent& event) {
+  Display* dpy = display_.display();
+  Atom fullscreen_atom = XInternAtom(dpy, "WM_FULLSCREEN", False);
+  Atom unmapping_atom = XInternAtom(dpy, "WM_UNMAPPING", False);
+  Atom delete_atom = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+
+  // Window close / destroy requests.
+  if (event.type == DestroyNotify) {
+    return true;
+  }
+  if (event.type == ClientMessage && event.xclient.message_type == delete_atom) {
+    return true;
+  }
+  if (event.type == UnmapNotify) {
+    revert_fullscreen();
+    sync_layout_children();
+    sync_embedded_applications();
+    return true;
+  }
+  if (event.type == MapNotify) {
+    sync_layout_children();
+    sync_embedded_applications();
+    return true;
+  }
+  if (event.type == ClientMessage) {
+    // WM_FULLSCREEN / WM_UNMAPPING requests arrive as ClientMessages with
+    // message_type equal to the atom. (This X11 install does not expose
+    // XGetClientProperty in the trimmed headers; the standard atom protocol
+    // mapping is used.)
+    bool fullscreen_requested =
+        event.xclient.message_type == fullscreen_atom;
+    bool unmapping = event.xclient.message_type == unmapping_atom;
+    if (unmapping) {
+      revert_fullscreen();
+      return true;
+    }
+    if (fullscreen_requested) {
+      apply_fullscreen_mode();
+      return true;
+    }
+    return false;
+  }
+  if (event.type == ConfigureNotify && event.xconfigure.window == main_window_id_) {
+    // P1.2 dynamic layout sync: main window geometry changed -> recompute
+    // layout, resize region children, refresh embedded applications.
+    const x11::WindowGeometry g =
+        x11::get_window_geometry(display_, main_window_id_);
+    if (g.width != tracked_main_w_ || g.height != tracked_main_h_) {
+      tracked_main_w_ = g.width;
+      tracked_main_h_ = g.height;
+      layout_engine_.resize(g.width, g.height);
+      sync_layout_children();
+      sync_embedded_applications();
+      if (logger_) {
+        char line[128];
+        std::snprintf(line, sizeof(line),
+                      "configure notify: main window %dx%d layout sync",
+                      g.width, g.height);
+        logger_->info(line);
+      }
+    }
+  }
+  return false;
+}
+
 bool LoomDesktop::pump_until_close(int timeout_ms) {
   Display* dpy = display_.display();
   Atom delete_atom = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
@@ -737,6 +924,7 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
   static std::chrono::steady_clock::time_point last_frame_log_time{};
   const auto begin = std::chrono::steady_clock::now();
   while (true) {
+    apply_pending_display_change();
     if (timeout_ms > 0) {
       const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - begin);
@@ -770,38 +958,37 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
       }
       continue;
     }
-    if (event.type == DestroyNotify) {
-      return false;
-    }
-    if (event.type == ClientMessage &&
-        event.xclient.message_type == delete_atom) {
-      return false;
-    }
-    if (event.type == ConfigureNotify && event.xconfigure.window == main_window_id_) {
-      // P1.2 dynamic layout sync: main window geometry changed -> recompute
-      // layout, resize region children, refresh embedded applications.
-      const x11::WindowGeometry g =
-          x11::get_window_geometry(display_, main_window_id_);
-      if (g.width != tracked_main_w_ || g.height != tracked_main_h_) {
-        tracked_main_w_ = g.width;
-        tracked_main_h_ = g.height;
-        layout_engine_.resize(g.width, g.height);
-        sync_layout_children();
-        sync_embedded_applications();
-        if (logger_) {
-          char line[128];
-          std::snprintf(line, sizeof(line),
-                        "configure notify: main window %dx%d layout sync",
-                        g.width, g.height);
-          logger_->info(line);
-        }
+    // Main-window target events (WM_FULLSCREEN / WM_UNMAPPING / MapNotify /
+    // UnmapNotify / ConfigureNotify / close / destroy) are handled by the
+    // desktop; other events fall through to the normal dispatch below.
+    auto main_window_event = [&](const XEvent& ev) {
+      switch (ev.type) {
+        case ClientMessage:
+          return ev.xclient.window == main_window_id_;
+        case DestroyNotify:
+          return ev.xdestroywindow.window == main_window_id_;
+        case MapNotify:
+          return ev.xmap.window == main_window_id_;
+        case UnmapNotify:
+          return ev.xunmap.window == main_window_id_;
+        case ConfigureNotify:
+          return ev.xconfigure.window == main_window_id_;
+        default:
+          return false;
       }
+    };
+    if (main_window_event(event)) {
+      if (!handle_main_window_event(event)) {
+        continue;
+      }
+      continue;
     }
   }
 }
 
 void LoomDesktop::pump_forever() {
   while (true) {
+    apply_pending_display_change();
     Display* dpy = display_.display();
     XSync(dpy, False);
     while (XPending(dpy) > 0) {

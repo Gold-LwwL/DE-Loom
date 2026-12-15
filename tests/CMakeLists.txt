@@ -14,6 +14,12 @@ add_executable(test_desktop test_desktop.cc)
 target_link_libraries(test_event_bus PRIVATE loom-platform)
 target_link_libraries(test_event_store PRIVATE loom-platform)
 target_link_libraries(test_desktop PRIVATE loom-desktop-core)
+add_executable(test_desktop_layout test_desktop_layout.cc)
+target_link_libraries(test_desktop_layout PRIVATE loom-graphics)
+add_executable(test_desktop_bootstrap test_desktop_bootstrap.cc)
+target_link_libraries(test_desktop_bootstrap PRIVATE loom-desktop-core)
+add_executable(test_desktop_integration test_desktop_integration.cc)
+target_link_libraries(test_desktop_integration PRIVATE loom-desktop-core)
 
 add_executable(test_graphics test_graphics.cc)
 add_executable(test_brain test_brain.cc)
@@ -43,6 +49,9 @@ add_test(NAME event_bus COMMAND test_event_bus)
 add_test(NAME event_store COMMAND test_event_store)
 add_test(NAME task_store COMMAND test_task_store)
 add_test(NAME desktop COMMAND test_desktop)
+add_test(NAME desktop_layout COMMAND test_desktop_layout)
+add_test(NAME desktop_bootstrap COMMAND test_desktop_bootstrap)
+add_test(NAME desktop_integration COMMAND test_desktop_integration)
 add_test(NAME graphics COMMAND test_graphics)
 
 add_test(NAME graphics3d COMMAND test_graphics3d)
@@ -54,3 +63,17 @@ add_test(NAME editor COMMAND test_editor)
 add_test(NAME integration COMMAND test_integration)
 add_test(NAME schema_migration COMMAND test_schema_migration)
 add_test(NAME runtime COMMAND test_runtime)
+
+# X11 integration wrappers (P0-F): run the X11 tooling only when a DISPLAY
+# is available and the tool exists; otherwise SKIP so the suite remains
+# meaningful in headless build environments while keeping P0-A/P0-C coverage
+# reproducible in real X11 sessions.
+set(LOOM_TOOLS_DIR "${CMAKE_CURRENT_BINARY_DIR}/../tools")
+add_test(NAME x11_basic_window
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/x11_wrapper.sh"
+           "${LOOM_TOOLS_DIR}/x11-basic-window" --width 400 --height 300 --selftest)
+add_test(NAME x11_reparent
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/x11_wrapper.sh" "${LOOM_TOOLS_DIR}/reparent-test"
+           --launch xterm)
+add_test(NAME x11_input_focus
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/x11_wrapper.sh" "${LOOM_TOOLS_DIR}/xintest")

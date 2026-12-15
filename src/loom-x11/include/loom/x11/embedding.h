@@ -53,6 +53,12 @@ class ReparentEngine {
   bool detach(Window client_window, int x, int y, unsigned int width,
               unsigned int height);
 
+  // Moves a client window back to the display root, preserving its current
+  // geometry (P0-C: cleanup of embedded targets after abnormal exit / window
+  // replaced). Returns true on X success; false on error or when the window
+  // does not exist.
+  bool detach_to_root(Window client_window);
+
  private:
   DisplayConnection& display_;
 };

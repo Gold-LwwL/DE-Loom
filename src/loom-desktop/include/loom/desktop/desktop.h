@@ -3,6 +3,7 @@
 #include "loom/desktop/config.h"
 #include "loom/desktop/embedding_policy.h"
 #include "loom/desktop/logging.h"
+#include <X11/Xlib.h>
 #include "loom/graphics/layout.h"
 #include "loom/graphics/monitors.h"
 #include "loom/graphics/renderer.h"
@@ -14,6 +15,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,6 +54,11 @@ class LoomDesktop {
   // Launches an embedded application (default xterm) and reparents it into
   // the central container; registers the launched process with the policy.
   void embed_xterm(bool force = true);
+
+  // Launches an embedded application by label (e.g. "xterm", "emacs") and
+  // reparents its window into the central container; registers the launched
+  // process with the policy. Application switching (P0-C).
+  void embed_application(const std::string& label);
 
   // Initializes the P2 graphics layer: layout engine, Cairo/Pango renderer
   // for region windows, frame statistics, display roles and a background
@@ -99,9 +106,28 @@ class LoomDesktop {
   // state, pointer focus).
   void apply_fullscreen_mode();
 
+  // Handles main-window target events (P0-A): WM_FULLSCREEN request,
+  // WM_UNMAPPING / UnmapNotify, MapNotify, ConfigureNotify and window
+  // close/destroy. Returns true when the event is consumed by the desktop.
+  bool handle_main_window_event(XEvent& event);
+
+  // Releases the current fullscreen mapping (WM_UNMAPPING / UnmapNotify):
+  // clears the fullscreen state and restores pointer focus to the main window.
+  void revert_fullscreen();
+
   // Reconciles the main window geometry with a monitor output change.
   void resize_main_for_display_change(const graphics::Monitors::ScanResult& result,
                                       bool primary_changed);
+
+  // Stores the latest monitor scan result and flags the UI loop to apply the
+  // display change on its own idle iteration (P0-D: UI thread owns layout
+  // reconciliation; monitor thread never mutates the layout model directly).
+  void store_display_scan(const graphics::Monitors::ScanResult& result,
+                          bool primary_changed);
+
+  // Applies any pending display change using the latest scan result on the
+  // UI/event thread (called from the event loops; never blocks the UI).
+  void apply_pending_display_change();
 
   EmbeddingPolicy& embedding_policy() { return policy_; }
 
@@ -162,6 +188,18 @@ class LoomDesktop {
   // Embedded application target window ids (ownership tracked for safe
   // teardown; only PIDs are signalled on cleanup_own()).
   std::vector<uint64_t> embedded_targets_;
+
+  // P0-D monitor/UI lifecycle separation: the monitor scan thread stores the
+  // latest scan result when it detects a display change and signals the UI
+  // loop to reconcile the layout on its own idle iteration. The layout model
+  // itself is never mutated on the monitor thread (no shared-layout race with
+  // the render/sync threads).
+  std::mutex scan_mutex_;
+  graphics::Monitors::ScanResult latest_scan_;
+  bool display_change_pending_ = false;
+  // Last scan seen by the monitor thread; only accessed by that thread so
+  // change detection never races with the UI-thread snapshot above.
+  std::vector<graphics::MonitorInfo> last_monitor_scan_outputs_;
 
   // P2 graphics layer.
   graphics::LayoutEngine layout_engine_;

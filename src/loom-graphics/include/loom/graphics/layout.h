@@ -15,6 +15,9 @@ struct RegionSpec {
   // Preferred thickness for edge regions (width for left/right, height for
   // top/bottom). Central region takes the remaining space.
   int size = 0;
+  // Minimum thickness after adjustment (P0-B: region size limits). Zero =
+  // no minimum. Hidden/collapsed regions always take no space.
+  int min_size = 0;
   bool visible = true;
   bool collapsed = false;
 };
@@ -29,6 +32,11 @@ struct RegionRect {
 
 // Layout engine: computes region rectangles for a given window size, supports
 // region adjust (size), collapse and restore, and profile save/load.
+//
+// Single-threaded by design (P0-D: only the desktop main/UI thread touches
+// the layout model); the monitor scan thread only detects display changes and
+// signals the UI loop to reconcile the layout. This keeps the render and
+// sync paths free of shared-mutable-state races.
 class LayoutEngine {
  public:
   LayoutEngine();

@@ -100,6 +100,17 @@ void fake_type_ascii(Display* dpy, const std::string& text) {
 int run(int argc, char** argv) {
   const Options options = parse_options(argc, argv);
 
+  // Fcitx5 candidate-window validation needs an input method configured for
+  // the launched xterm. Skip cleanly when the session has none (same policy
+  // as other X11 tests skipping without DISPLAY).
+  const char* xmodifiers = std::getenv("XMODIFIERS");
+  if (xmodifiers == nullptr || xmodifiers[0] == '\0') {
+    std::printf(
+        "SKIP: XMODIFIERS unset; no input method configured for candidate "
+        "window test\n");
+    return 0;
+  }
+
   try {
     loom::x11::DisplayConnection display;
     Display* dpy = display.display();

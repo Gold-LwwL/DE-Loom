@@ -8,11 +8,11 @@ namespace loom::graphics {
 LayoutEngine LayoutEngine::default_profile() {
   LayoutEngine engine;
   engine.regions_ = {
-      {"top", RegionSide::Top, 30},
-      {"left", RegionSide::Left, 160},
-      {"center", RegionSide::Center, 0},
-      {"right", RegionSide::Right, 280},
-      {"bottom", RegionSide::Bottom, 200},
+      {"top", RegionSide::Top, 30, 12},
+      {"left", RegionSide::Left, 160, 64},
+      {"center", RegionSide::Center, 0, 0},
+      {"right", RegionSide::Right, 280, 120},
+      {"bottom", RegionSide::Bottom, 200, 120},
   };
   return engine;
 }
@@ -44,6 +44,20 @@ void LayoutEngine::recompute() {
     }
   }
 
+  // Clamp edge sizes to the available space so geometry stays inside the main
+  // window across resolutions (P0-B requirement 7). Left/right are clamped
+  // sequentially so their combined width never exceeds the window width;
+  // top/bottom likewise for the height.
+  auto clamp_edge = [](int value, int available) {
+    if (value < 0) return 0;
+    if (available < 0) return 0;
+    return value < available ? value : available;
+  };
+  left_w = clamp_edge(left_w, width_ - right_w);
+  right_w = clamp_edge(right_w, width_ - left_w);
+  bottom_h = clamp_edge(bottom_h, height_ - top_h);
+  top_h = clamp_edge(top_h, height_ - bottom_h);
+
   const int mid_y = top_h;
   const int mid_h = height_ - top_h - bottom_h;
   const int mid_x = left_w;
@@ -54,21 +68,37 @@ void LayoutEngine::recompute() {
     rect.name = r.name;
     rect.visible = r.visible;
     rect.collapsed = r.collapsed;
+    const bool take_space = r.visible && !r.collapsed;
     switch (r.side) {
       case RegionSide::Top:
-        rect.x = 0; rect.y = 0; rect.w = width_; rect.h = top_h;
+        rect.x = 0;
+        rect.y = 0;
+        rect.w = take_space ? width_ : 0;
+        rect.h = take_space ? top_h : 0;
         break;
       case RegionSide::Bottom:
-        rect.x = 0; rect.y = height_ - bottom_h; rect.w = width_; rect.h = bottom_h;
+        rect.x = 0;
+        rect.y = height_ - (take_space ? bottom_h : 0);
+        rect.w = take_space ? width_ : 0;
+        rect.h = take_space ? bottom_h : 0;
         break;
       case RegionSide::Left:
-        rect.x = 0; rect.y = mid_y; rect.w = left_w; rect.h = mid_h;
+        rect.x = 0;
+        rect.y = mid_y;
+        rect.w = take_space ? left_w : 0;
+        rect.h = take_space ? mid_h : 0;
         break;
       case RegionSide::Right:
-        rect.x = width_ - right_w; rect.y = mid_y; rect.w = right_w; rect.h = mid_h;
+        rect.x = width_ - (take_space ? right_w : 0);
+        rect.y = mid_y;
+        rect.w = take_space ? right_w : 0;
+        rect.h = take_space ? mid_h : 0;
         break;
       case RegionSide::Center:
-        rect.x = mid_x; rect.y = mid_y; rect.w = mid_w; rect.h = mid_h;
+        rect.x = mid_x;
+        rect.y = mid_y;
+        rect.w = take_space ? mid_w : 0;
+        rect.h = take_space ? mid_h : 0;
         break;
     }
     rects_.push_back(std::move(rect));
@@ -79,7 +109,9 @@ bool LayoutEngine::adjust_region(const std::string& name, int size) {
   bool found = false;
   for (auto& region : regions_) {
     if (region.name == name) {
-      region.size = size < 0 ? 0 : size;
+      // Clamp to the configured minimum thickness so regions never shrink
+      // below their minimum (P0-B, min-size limits).
+      region.size = size < region.min_size ? region.min_size : (size < 0 ? 0 : size);
       found = true;
       break;
     }
