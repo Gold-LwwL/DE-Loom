@@ -44,9 +44,13 @@ class ReparentEngine {
  public:
   explicit ReparentEngine(DisplayConnection& display);
 
-  // Reparent client_window into host_window, resizing it to match host's
-  // current geometry. Returns true on X success; false on X error.
-  bool attach(Window host_window, Window client_window);
+  // Reparent client_window into host_window. By default the client is sized
+  // to the host's current geometry; optional x/y/width/height place it at a
+  // specific rectangle inside the host (used by the spatial central stage).
+  // Zero width/height means "use the host size". Returns true on X success;
+  // false on X error.
+  bool attach(Window host_window, Window client_window, int x = 0, int y = 0,
+              unsigned int width = 0, unsigned int height = 0);
 
   // Detach client_window back to the root window, restoring its original
   // size/position as provided. Returns true on X success.

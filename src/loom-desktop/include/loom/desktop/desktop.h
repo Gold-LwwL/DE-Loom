@@ -8,6 +8,9 @@
 #include "loom/graphics/monitors.h"
 #include "loom/graphics/renderer.h"
 #include "loom/graphics/roles.h"
+#include "loom/graphics3d/camera.h"
+#include "loom/graphics3d/renderer.h"
+#include "loom/graphics3d/scene.h"
 #include "loom/x11/display.h"
 #include "loom/x11/window.h"
 #include "loom/x11/wm.h"
@@ -64,6 +67,20 @@ class LoomDesktop {
   // for region windows, frame statistics, display roles and a background
   // monitor scan (never blocks the UI event loop).
   void init_graphics();
+
+  // Creates one GLX spatial panel per visible layout region (ADR-0007).
+  // Failures are isolated per panel: the desktop keeps its Cairo fallback.
+  void init_spatial_panels();
+
+  // Moves/resizes GLX panels after a layout change.
+  void sync_spatial_panels();
+
+  // Releases GLX panel windows/contexts before layout containers are reused.
+  void destroy_spatial_panels();
+
+  // True when at least one spatial panel was initialized successfully.
+  bool spatial_enabled() const { return spatial_enabled_; }
+  std::size_t spatial_panel_count() const { return spatial_panels_.size(); }
 
   // Pumps the main window event loop until the window is closed or
   // destroyed (WM_DELETE_WINDOW). If timeout_ms > 0, closes cleanly after
@@ -156,6 +173,13 @@ class LoomDesktop {
 
  private:
   void create_container(LayoutContainer& target);
+  void application_rect(int& x, int& y, int& w, int& h) const;
+  int render_spatial_panels();
+  bool make_label_texture(const std::string& label, std::vector<uint8_t>& rgba,
+                          int& width, int& height);
+  void build_panel_scene(int index, graphics3d::Scene& scene,
+                         graphics3d::Camera& camera);
+  void update_panel_scene(int index, double time_seconds);
 
   x11::DisplayConnection display_;
   std::string title_;
@@ -209,6 +233,18 @@ class LoomDesktop {
   graphics::DisplayRoles roles_;
   std::thread monitor_thread_;
   bool monitor_running_ = false;
+
+  // ADR-0007: GLX spatial panels embedded in the five layout regions.
+  struct SpatialPanelState {
+    std::unique_ptr<graphics3d::SpatialRenderer> renderer;
+    graphics3d::Scene scene;
+    graphics3d::Camera camera;
+    bool enabled = false;
+    int region_index = -1;
+  };
+  std::vector<SpatialPanelState> spatial_panels_;
+  bool spatial_enabled_ = false;
+  std::chrono::steady_clock::time_point spatial_start_time_;
 };
 
 }  // namespace loom::desktop

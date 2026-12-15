@@ -10,7 +10,11 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 
+#include <pango/pangocairo.h>
+#include <glib-object.h>
+
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <atomic>
 #include <cstdio>
@@ -43,12 +47,74 @@ constexpr int kMonitorScanIntervalSeconds = 3;
 // Frame render log throttle (seconds between log lines).
 constexpr int kFrameLogIntervalMs = 2000;
 
-// Renders one frame when the event loop is idle, so background monitor work
-// never blocks UI painting.
-void render_if_idle(graphics::Renderer& renderer, int timeout_ms) {
-  if (!renderer.render_frame()) {
-    return;
+graphics3d::ObjectSpec make_spatial_node(const std::string& id, int color,
+                                         double x, double y, double z,
+                                         double sx, double sy, double sz) {
+  graphics3d::ObjectSpec spec;
+  spec.id = id;
+  spec.name = id;
+  spec.type = 0;
+  spec.position[0] = x;
+  spec.position[1] = y;
+  spec.position[2] = z;
+  spec.scale[0] = sx;
+  spec.scale[1] = sy;
+  spec.scale[2] = sz;
+  spec.color = color;
+  spec.visible = true;
+  return spec;
+}
+
+constexpr int kSpatialPanelCount = 5;
+
+struct PanelCamera {
+  double fit_width;
+  double half_angle_deg;
+  double pitch;
+  double yaw;
+  double speed;
+  double target[3];
+};
+
+// Distinct framing per region. A fixed horizontal half-angle keeps object
+// scale stable across very wide and very narrow regions; fit_width controls
+// how much world width must stay visible.
+constexpr PanelCamera kPanelCameras[kSpatialPanelCount] = {
+    {5.5, 35.0, 1.05, 0.35, 0.18, {0.0, 0.20, 0.0}},
+    {1.35, 38.0, 0.42, 0.60, 0.12, {0.0, 0.00, 0.0}},
+    {6.0, 34.0, 0.58, 0.48, 0.06, {0.0, 0.15, 0.0}},
+    {1.15, 38.0, 0.30, -0.55, 0.14, {0.0, 0.00, 0.0}},
+    {6.0, 34.0, 0.80, 0.22, 0.10, {0.0, 0.20, 0.0}},
+};
+
+std::string panel_label(int index) {
+  switch (index) {
+    case 0:
+      return "状态";
+    case 1:
+      return "导航";
+    case 2:
+      return "应用工作区";
+    case 3:
+      return "上下文";
+    case 4:
+      return "时间轴";
+    default:
+      return "区域";
   }
+}
+
+void place_camera(graphics3d::Camera& camera, const PanelCamera& params,
+                  double time_seconds) {
+  const double yaw = params.yaw + time_seconds * params.speed;
+  const double half_angle =
+      params.half_angle_deg * static_cast<double>(M_PI) / 180.0;
+  const double radius = params.fit_width / std::tan(half_angle);
+  const double horizontal = radius * std::cos(params.pitch);
+  camera.set_target({params.target[0], params.target[1], params.target[2]});
+  camera.set_position({params.target[0] + horizontal * std::cos(yaw),
+                       params.target[1] + radius * std::sin(params.pitch),
+                       params.target[2] + horizontal * std::sin(yaw)});
 }
 
 }  // namespace
@@ -323,10 +389,14 @@ void LoomDesktop::sync_layout_children() {
       container.h = rect.h;
     }
   }
+  sync_spatial_panels();
 }
 
 void LoomDesktop::destroy_layout_containers() {
   Display* dpy = display_.display();
+  // GLX panel windows are children of the region containers; release their
+  // contexts/windows first so no X resource outlives its parent.
+  destroy_spatial_panels();
   // Embedded targets owned by the central container are detached back to the
   // root before the containers are destroyed, so no stale child remains.
   for (uint64_t target : embedded_targets_) {
@@ -398,7 +468,391 @@ bool LoomDesktop::adjust_layout_region(const std::string& name, int size) {
   }
   layout_engine_.resize(tracked_main_w_, tracked_main_h_);
   sync_layout_children();
+  sync_embedded_applications();
   return true;
+}
+
+void LoomDesktop::application_rect(int& x, int& y, int& w, int& h) const {
+  const LayoutContainer& central = layout_[kCentralIndex];
+  int title_h = std::min(26, std::max(14, central.h / 12));
+  const int margin_left = 12;
+  const int margin_right = std::max(120, central.w / 6);
+  const int margin_bottom = 46;
+  int app_x = margin_left;
+  int app_y = title_h + 8;
+  int app_w = central.w - margin_left - margin_right;
+  int app_h = central.h - app_y - margin_bottom;
+  if (app_w < 80) {
+    app_w = std::max(40, central.w - 24);
+    app_x = 12;
+  }
+  if (app_h < 40) {
+    app_h = std::max(24, central.h - app_y - 8);
+  }
+  x = app_x;
+  y = app_y;
+  w = std::max(1, app_w);
+  h = std::max(1, app_h);
+}
+
+bool LoomDesktop::make_label_texture(const std::string& label,
+                                     std::vector<uint8_t>& rgba, int& width,
+                                     int& height) {
+  PangoFontDescription* font = pango_font_description_new();
+  if (font == nullptr) {
+    return false;
+  }
+  pango_font_description_set_family(font, "Noto Sans CJK SC");
+  pango_font_description_set_size(font, 14 * PANGO_SCALE);
+
+  cairo_surface_t* measure =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+  cairo_t* measure_cr = cairo_create(measure);
+  PangoLayout* layout = pango_cairo_create_layout(measure_cr);
+  pango_layout_set_font_description(layout, font);
+  pango_layout_set_text(layout, label.c_str(), -1);
+  int text_w = 0;
+  int text_h = 0;
+  pango_layout_get_pixel_size(layout, &text_w, &text_h);
+  g_object_unref(layout);
+  cairo_destroy(measure_cr);
+  cairo_surface_destroy(measure);
+
+  const int padding = 6;
+  width = std::max(1, text_w + padding * 2);
+  height = std::max(1, text_h + padding * 2);
+  cairo_surface_t* surface =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+  if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+    pango_font_description_free(font);
+    return false;
+  }
+  cairo_t* cr = cairo_create(surface);
+  cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+  cairo_paint(cr);
+  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+  cairo_set_source_rgb(cr, 0.94, 0.96, 1.0);
+  cairo_move_to(cr, padding, padding);
+  layout = pango_cairo_create_layout(cr);
+  pango_layout_set_font_description(layout, font);
+  pango_layout_set_text(layout, label.c_str(), -1);
+  pango_cairo_show_layout(cr, layout);
+  cairo_surface_flush(surface);
+
+  const uint8_t* pixels = cairo_image_surface_get_data(surface);
+  const int stride = cairo_image_surface_get_stride(surface);
+  rgba.assign(static_cast<size_t>(width) * height * 4, 0);
+  for (int row = 0; row < height; ++row) {
+    const uint8_t* source = pixels + row * stride;
+    for (int col = 0; col < width; ++col) {
+      // Cairo ARGB32 is little-endian BGRA and premultiplied.
+      const uint8_t blue = source[col * 4 + 0];
+      const uint8_t green = source[col * 4 + 1];
+      const uint8_t red = source[col * 4 + 2];
+      const uint8_t alpha = source[col * 4 + 3];
+      uint8_t* out = &rgba[(static_cast<size_t>(row) * width + col) * 4];
+      if (alpha == 0) {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+      } else {
+        out[0] = static_cast<uint8_t>(red * 255 / alpha);
+        out[1] = static_cast<uint8_t>(green * 255 / alpha);
+        out[2] = static_cast<uint8_t>(blue * 255 / alpha);
+        out[3] = alpha;
+      }
+    }
+  }
+  g_object_unref(layout);
+  cairo_destroy(cr);
+  cairo_surface_destroy(surface);
+  pango_font_description_free(font);
+  return true;
+}
+
+void LoomDesktop::build_panel_scene(int index, graphics3d::Scene& scene,
+                                    graphics3d::Camera& camera) {
+  switch (index) {
+    case 0: {
+      scene.set_bounds(-5.0, 5.0, -1.4, 1.4);
+      for (int i = 0; i < 6; ++i) {
+        const double x = -4.0 + i * 1.6;
+        const double z = (i % 2 == 0) ? -0.35 : 0.35;
+        scene.add_node(make_spatial_node(std::to_string(i), i % 3, x, 0.32,
+                                         z, 0.34, 0.34, 0.34));
+        if (i > 0) {
+          scene.set_connection(i - 1, i);
+        }
+      }
+      break;
+    }
+    case 1: {
+      scene.set_bounds(-3.0, 3.0, -3.0, 3.0);
+      scene.add_node(make_spatial_node("0", 0, 0.0, 0.0, 0.0, 0.80, 0.80,
+                                       0.80));
+      for (int i = 1; i <= 8; ++i) {
+        const double angle = (i - 1) * 2.399963;
+        const double x = 0.55 * std::cos(angle);
+        const double z = 0.55 * std::sin(angle);
+        const double y = -2.2 + (i - 1) * 0.63;
+        scene.add_node(make_spatial_node(std::to_string(i), i % 3, x, y, z,
+                                         0.45, 0.45, 0.45));
+        scene.set_connection(0, i);
+      }
+      break;
+    }
+    case 2: {
+      scene.set_bounds(-6.0, 6.0, -4.0, 4.0);
+      for (int i = 0; i < 6; ++i) {
+        scene.add_node(make_spatial_node(
+            std::to_string(i), i % 3, -4.5 + i * 1.8, 0.35, -2.2, 1.10, 0.70,
+            0.70));
+      }
+      for (int i = 0; i < 3; ++i) {
+        scene.add_node(make_spatial_node(
+            std::to_string(6 + i), (i + 1) % 3, 4.6, 0.45 + i * 0.55,
+            -1.2 + i * 1.1, 0.90, 1.00, 0.90));
+      }
+      for (int i = 1; i < 6; ++i) {
+        scene.set_connection(i - 1, i);
+      }
+      break;
+    }
+    case 3: {
+      scene.set_bounds(-3.0, 3.0, -3.0, 3.0);
+      for (int i = 0; i < 10; ++i) {
+        const double angle = i * 2.399963;
+        const double y = -2.1 + i * 0.47;
+        scene.add_node(make_spatial_node(
+            std::to_string(i), i % 3, 0.65 * std::cos(angle), y,
+            0.65 * std::sin(angle), 0.42, 0.42, 0.42));
+        if (i > 0) {
+          scene.set_connection(i - 1, i);
+        }
+      }
+      scene.add_node(make_spatial_node("10", 2, 0.0, 0.0, 0.0, 0.80, 0.80,
+                                       0.80));
+      for (int i = 0; i < 10; i += 2) {
+        scene.set_connection(10, i);
+      }
+      break;
+    }
+    case 4:
+    default: {
+      scene.set_bounds(-6.0, 6.0, -1.2, 1.2);
+      for (int i = 0; i < 12; ++i) {
+        const double x = -5.5 + i * 1.0;
+        const double height = 0.8 + 0.55 * std::sin(i * 0.9);
+        scene.add_node(make_spatial_node(
+            std::to_string(i), i % 3, x, height / 2.0, 0.0, 0.35, height,
+            0.35));
+        if (i > 0) {
+          scene.set_connection(i - 1, i);
+        }
+      }
+      scene.add_node(make_spatial_node("12", 2, 0.0, 1.2, 0.0, 0.10, 2.4,
+                                       0.10));
+      break;
+    }
+  }
+  const PanelCamera& params = kPanelCameras[index];
+  camera.set_target({params.target[0], params.target[1], params.target[2]});
+  const double half_angle =
+      params.half_angle_deg * static_cast<double>(M_PI) / 180.0;
+  const double radius = params.fit_width / std::tan(half_angle);
+  camera.set_position({params.target[0] + radius * std::cos(params.yaw),
+                       params.target[1] + radius * 0.55,
+                       params.target[2] + radius * std::sin(params.yaw)});
+}
+
+void LoomDesktop::update_panel_scene(int index, double time_seconds) {
+  if (index < 0 || index >= static_cast<int>(spatial_panels_.size())) {
+    return;
+  }
+  SpatialPanelState& panel = spatial_panels_[index];
+  if (!panel.enabled) {
+    return;
+  }
+  const double speed = kPanelCameras[index].speed;
+  for (size_t node_index = 0; node_index < panel.scene.nodes().size();
+       ++node_index) {
+    const std::string id = panel.scene.nodes()[node_index].spec.id;
+    const int numeric_id = std::atoi(id.c_str());
+    panel.scene.set_node_rotation(numeric_id, 0.0,
+                                  time_seconds * (0.4 + speed) + numeric_id * 0.35,
+                                  0.0);
+    if (index == 0) {
+      panel.scene.set_node_position(
+          numeric_id, panel.scene.nodes()[node_index].spec.position[0],
+          0.32 + 0.10 * std::sin(time_seconds * 2.0 + numeric_id),
+          panel.scene.nodes()[node_index].spec.position[2]);
+    } else if (index == 4) {
+      const double height =
+          std::max(0.15, panel.scene.nodes()[node_index].spec.scale[1] +
+                                0.20 * std::sin(time_seconds * 1.6 + numeric_id));
+      panel.scene.set_node_scale(numeric_id,
+                                 panel.scene.nodes()[node_index].spec.scale[0],
+                                 height,
+                                 panel.scene.nodes()[node_index].spec.scale[2]);
+      panel.scene.set_node_position(
+          numeric_id, panel.scene.nodes()[node_index].spec.position[0],
+          height / 2.0, panel.scene.nodes()[node_index].spec.position[2]);
+    }
+  }
+  XWindowAttributes attrs;
+  double aspect = 1.0;
+  if (XGetWindowAttributes(display_.display(), panel.renderer->window(),
+                           &attrs) != 0 &&
+      attrs.height > 0) {
+    aspect = static_cast<double>(attrs.width) /
+             static_cast<double>(attrs.height);
+  }
+  const double half_angle =
+      kPanelCameras[index].half_angle_deg * static_cast<double>(M_PI) / 180.0;
+  const double vertical_fov =
+      2.0 * std::atan(std::tan(half_angle) / aspect) * 180.0 /
+      static_cast<double>(M_PI);
+  panel.camera.set_fov_deg(static_cast<float>(vertical_fov));
+  place_camera(panel.camera, kPanelCameras[index], time_seconds);
+}
+
+void LoomDesktop::init_spatial_panels() {
+  destroy_spatial_panels();
+  const char* disabled = std::getenv("LOOM_SPATIAL");
+  if (disabled != nullptr &&
+      (std::strcmp(disabled, "0") == 0 || std::strcmp(disabled, "off") == 0)) {
+    if (logger_) {
+      logger_->info("spatial panels disabled by LOOM_SPATIAL");
+    }
+    return;
+  }
+
+  spatial_panels_.clear();
+  spatial_panels_.reserve(kSpatialPanelCount);
+  int successful = 0;
+  std::string first_gl_info;
+  for (int index = 0; index < kSpatialPanelCount; ++index) {
+    SpatialPanelState panel;
+    panel.region_index = index;
+    panel.renderer = std::make_unique<graphics3d::SpatialRenderer>();
+    build_panel_scene(index, panel.scene, panel.camera);
+    const std::string label = panel_label(index);
+    std::vector<uint8_t> label_rgba;
+    int label_w = 0;
+    int label_h = 0;
+    if (make_label_texture(label, label_rgba, label_w, label_h)) {
+      panel.renderer->set_hud_texture(label_rgba.data(), label_w, label_h);
+    }
+    const LayoutContainer& container = layout_[index];
+    if (container.window == None || container.w <= 2 || container.h <= 2) {
+      spatial_panels_.push_back(std::move(panel));
+      continue;
+    }
+    if (!panel.renderer->create_child(display_, container.window,
+                                      container.w - 2, container.h - 2,
+                                      label)) {
+      if (logger_) {
+        logger_->warn("spatial panel init failed for " + label + ": " +
+                      panel.renderer->context().last_init_error());
+      }
+      spatial_panels_.push_back(std::move(panel));
+      continue;
+    }
+    panel.enabled = true;
+    ++successful;
+    if (first_gl_info.empty()) {
+      first_gl_info = panel.renderer->version_info();
+    }
+    spatial_panels_.push_back(std::move(panel));
+  }
+  spatial_enabled_ = successful > 0;
+  spatial_start_time_ = std::chrono::steady_clock::now();
+  if (logger_) {
+    logger_->info("spatial panels: " + std::to_string(successful) + "/" +
+                  std::to_string(kSpatialPanelCount) + " active; " +
+                  first_gl_info);
+  }
+}
+
+void LoomDesktop::sync_spatial_panels() {
+  Display* dpy = display_.display();
+  for (auto& panel : spatial_panels_) {
+    if (!panel.enabled || panel.renderer == nullptr) {
+      continue;
+    }
+    const LayoutContainer& container = layout_[panel.region_index];
+    const graphics::RegionRect* rect =
+        layout_engine_.find(kEngineRegionNames[panel.region_index]);
+    if (container.window == None || rect == nullptr || !rect->visible ||
+        rect->collapsed || rect->w <= 2 || rect->h <= 2) {
+      XWindowAttributes attrs;
+      if (XGetWindowAttributes(dpy, panel.renderer->window(), &attrs) != 0 &&
+          attrs.map_state != IsUnmapped) {
+        XUnmapWindow(dpy, panel.renderer->window());
+      }
+      continue;
+    }
+    const int width = std::max(1, rect->w - 2);
+    const int height = std::max(1, rect->h - 2);
+    XWindowAttributes attrs;
+    if (XGetWindowAttributes(dpy, panel.renderer->window(), &attrs) == 0) {
+      continue;
+    }
+    if (attrs.width != width || attrs.height != height) {
+      XResizeWindow(dpy, panel.renderer->window(),
+                    static_cast<unsigned int>(width),
+                    static_cast<unsigned int>(height));
+    }
+    if (attrs.map_state == IsUnmapped) {
+      XMapWindow(dpy, panel.renderer->window());
+    }
+    panel.renderer->resize(width, height);
+  }
+  XSync(dpy, False);
+}
+
+void LoomDesktop::destroy_spatial_panels() {
+  for (auto& panel : spatial_panels_) {
+    if (panel.renderer != nullptr) {
+      panel.renderer->release();
+    }
+    panel.enabled = false;
+  }
+  spatial_panels_.clear();
+  spatial_enabled_ = false;
+}
+
+int LoomDesktop::render_spatial_panels() {
+  if (!spatial_enabled_ || spatial_panels_.empty()) {
+    return 0;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const double elapsed =
+      std::chrono::duration<double>(now - spatial_start_time_).count();
+  int64_t total_us = 0;
+  auto last_log = now;
+  for (size_t index = 0; index < spatial_panels_.size(); ++index) {
+    SpatialPanelState& panel = spatial_panels_[index];
+    if (!panel.enabled || panel.renderer == nullptr) {
+      continue;
+    }
+    update_panel_scene(static_cast<int>(index), elapsed);
+    const auto begin = std::chrono::steady_clock::now();
+    const bool ok = panel.renderer->render_frame(panel.camera, panel.scene);
+    total_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - begin)
+                    .count();
+    if (!ok && logger_ &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - last_log)
+                .count() >= 2000) {
+      last_log = std::chrono::steady_clock::now();
+      logger_->warn("spatial panel render failed: " +
+                    panel.renderer->context().last_init_error());
+    }
+  }
+  return static_cast<int>(total_us);
 }
 
 void LoomDesktop::sync_embedded_applications() {
@@ -486,7 +940,14 @@ void LoomDesktop::sync_embedded_applications() {
         continue;
       }
       loom::x11::ReparentEngine reparent(display_);
-      if (!reparent.attach(central.window, target)) {
+      int app_x = 0;
+      int app_y = 0;
+      int app_w = 0;
+      int app_h = 0;
+      application_rect(app_x, app_y, app_w, app_h);
+      if (!reparent.attach(central.window, target, app_x, app_y,
+                           static_cast<unsigned int>(app_w),
+                           static_cast<unsigned int>(app_h))) {
         if (logger_) {
           logger_->warn("embedded app reattach after central resize failed");
         }
@@ -653,7 +1114,14 @@ void LoomDesktop::embed_application(const std::string& label) {
   }
 
   loom::x11::ReparentEngine reparent(display_);
-  bool ok = reparent.attach(layout_[kCentralIndex].window, target);
+  int app_x = 0;
+  int app_y = 0;
+  int app_w = 0;
+  int app_h = 0;
+  application_rect(app_x, app_y, app_w, app_h);
+  bool ok = reparent.attach(layout_[kCentralIndex].window, target, app_x,
+                            app_y, static_cast<unsigned int>(app_w),
+                            static_cast<unsigned int>(app_h));
   if (!ok) {
     if (logger_) {
       logger_->warn("reparent " + label + " into central container failed");
@@ -719,6 +1187,7 @@ void LoomDesktop::embed_application(const std::string& label) {
   // Track the embedded target window so central geometry changes re-parent
   // / resize it safely (P1.2/P1.3).
   set_embedded_target(static_cast<uint64_t>(target));
+  sync_embedded_applications();
   if (logger_) {
     char line[160];
     std::snprintf(line, sizeof(line),
@@ -752,6 +1221,7 @@ void LoomDesktop::init_graphics() {
     regions.push_back(region);
   }
   renderer_.init(display_, &layout_engine_, &frame_stats_, regions);
+  init_spatial_panels();
   monitors_.init(display_);
 
   // Initial monitor scan + background scan thread (non-blocking).
@@ -918,11 +1388,11 @@ bool LoomDesktop::handle_main_window_event(XEvent& event) {
 
 bool LoomDesktop::pump_until_close(int timeout_ms) {
   Display* dpy = display_.display();
-  Atom delete_atom = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
   // Throttled frame-render log timestamp (steady clock); first render
   // prints immediately, then one line every kFrameLogIntervalMs.
   static std::chrono::steady_clock::time_point last_frame_log_time{};
   const auto begin = std::chrono::steady_clock::now();
+  auto last_render = begin;
   while (true) {
     apply_pending_display_change();
     if (timeout_ms > 0) {
@@ -932,57 +1402,61 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
         return true;  // clean close by deadline
       }
     }
-    XEvent event;
     XSync(dpy, False);
-    if (XPending(dpy) == 0) {
-      // Idle: paint one frame (background rendering does not block events).
+    bool processed_events = false;
+    while (XPending(dpy) > 0) {
+      XEvent event;
+      // XNextEvent returns nonzero when an X protocol error was queued; this
+      // does not mean the window is gone, so log and keep pumping.
+      if (XNextEvent(dpy, &event) != 0) {
+        if (logger_) {
+          logger_->warn("XNextEvent reported an X protocol error; continuing");
+        }
+        break;
+      }
+      processed_events = true;
+      auto main_window_event = [&](const XEvent& ev) {
+        switch (ev.type) {
+          case ClientMessage:
+            return ev.xclient.window == main_window_id_;
+          case DestroyNotify:
+            return ev.xdestroywindow.window == main_window_id_;
+          case MapNotify:
+            return ev.xmap.window == main_window_id_;
+          case UnmapNotify:
+            return ev.xunmap.window == main_window_id_;
+          case ConfigureNotify:
+            return ev.xconfigure.window == main_window_id_;
+          default:
+            return false;
+        }
+      };
+      if (main_window_event(event)) {
+        handle_main_window_event(event);
+      }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t since_render_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_render)
+            .count();
+    if (!processed_events || since_render_ms >= 16) {
       if (logger_ && frame_stats_.frames() > 0) {
-        const auto now = std::chrono::steady_clock::now();
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - last_frame_log_time);
-        const int64_t elapsed_ms = elapsed.count();
+        const int64_t elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - last_frame_log_time)
+                .count();
         if (elapsed_ms >= kFrameLogIntervalMs) {
           last_frame_log_time = now;
-          std::printf("[loom] frame render:\n%s", frame_stats_.summary().c_str());
+          std::printf("[loom] frame render:\n%s",
+                      frame_stats_.summary().c_str());
         }
       }
-      render_if_idle(renderer_, timeout_ms);
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      continue;
+      renderer_.render_frame();
+      render_spatial_panels();
+      last_render = now;
     }
-    // XNextEvent returns nonzero when an X protocol error was queued; this does
-    // not mean the window is gone, so log and keep pumping.
-    if (XNextEvent(dpy, &event) != 0) {
-      if (logger_) {
-        logger_->warn("XNextEvent reported an X protocol error; continuing");
-      }
-      continue;
-    }
-    // Main-window target events (WM_FULLSCREEN / WM_UNMAPPING / MapNotify /
-    // UnmapNotify / ConfigureNotify / close / destroy) are handled by the
-    // desktop; other events fall through to the normal dispatch below.
-    auto main_window_event = [&](const XEvent& ev) {
-      switch (ev.type) {
-        case ClientMessage:
-          return ev.xclient.window == main_window_id_;
-        case DestroyNotify:
-          return ev.xdestroywindow.window == main_window_id_;
-        case MapNotify:
-          return ev.xmap.window == main_window_id_;
-        case UnmapNotify:
-          return ev.xunmap.window == main_window_id_;
-        case ConfigureNotify:
-          return ev.xconfigure.window == main_window_id_;
-        default:
-          return false;
-      }
-    };
-    if (main_window_event(event)) {
-      if (!handle_main_window_event(event)) {
-        continue;
-      }
-      continue;
-    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
 }
 

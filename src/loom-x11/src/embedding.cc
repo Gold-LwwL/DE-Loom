@@ -130,13 +130,20 @@ std::vector<WindowInfo> WindowDiscoverer::discover() const {
 ReparentEngine::ReparentEngine(DisplayConnection& display)
     : display_(display) {}
 
-bool ReparentEngine::attach(Window host_window, Window client_window) {
+bool ReparentEngine::attach(Window host_window, Window client_window, int x,
+                            int y, unsigned int width, unsigned int height) {
   Display* dpy = display_.display();
   if (host_window == None || client_window == None) {
     return false;
   }
 
   WindowGeometry host = get_window_geometry(display_, host_window);
+  if (width == 0) {
+    width = host.width;
+  }
+  if (height == 0) {
+    height = host.height;
+  }
 
   // If the client is already embedded in this host, keep the existing
   // parent/link state and only apply the new geometry. Re-running
@@ -166,13 +173,17 @@ bool ReparentEngine::attach(Window host_window, Window client_window) {
     XMapWindow(dpy, client_window);
   }
 
-  // Size the client to match the host geometry.
+  // Place/size the client at the requested rectangle inside the host.
   XWindowChanges changes;
-  changes.width = static_cast<int>(host.width);
-  changes.height = static_cast<int>(host.height);
-  if (XConfigureWindow(dpy, client_window, CWWidth | CWHeight, &changes) == 0) {
+  changes.x = x;
+  changes.y = y;
+  changes.width = static_cast<int>(width);
+  changes.height = static_cast<int>(height);
+  if (XConfigureWindow(dpy, client_window, CWX | CWY | CWWidth | CWHeight,
+                       &changes) == 0) {
     return false;
   }
+  XRaiseWindow(dpy, client_window);
   XSync(dpy, False);
   return true;
 }

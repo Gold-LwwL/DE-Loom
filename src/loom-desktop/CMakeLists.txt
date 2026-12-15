@@ -20,4 +20,5 @@ target_link_libraries(loom-desktop-core PUBLIC
   loom-x11
   loom-platform
   loom-graphics
+  loom-graphics3d
 )
