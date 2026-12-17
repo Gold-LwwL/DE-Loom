@@ -15,6 +15,7 @@
 #include "loom/object/object_store.h"
 #include "loom/object/scanner.h"
 
+#include <filesystem>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -30,10 +31,12 @@ int main(int argc, char** argv) {
   loom::object::Scanner scanner;
   loom::object::ObjectStore store;
 
-  if (::access("/tmp/loom-p4", X_OK) != 0) {
-    ::mkdir("/tmp/loom-p4", 0755);
-  }
-  if (!store.open("/tmp/loom-p4/objects.db")) {
+  const char* home = ::getenv("HOME");
+  const std::string store_dir =
+      std::string(home != nullptr ? home : ".") + "/.loom/state";
+  std::error_code ec;
+  std::filesystem::create_directories(store_dir, ec);
+  if (!store.open(store_dir + "/loom-objects.db")) {
     std::fprintf(stderr, "loom-objects: cannot open object store\n");
     return 2;
   }

@@ -16,6 +16,10 @@
 #include "loom/x11/wm.h"
 #include "loom/x11/embedding.h"
 
+#include "loom/platform/event.h"
+#include "loom/object/object.h"
+#include "loom/task/task.h"
+
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -24,6 +28,22 @@
 #include <vector>
 
 #include <sys/types.h>
+
+namespace loom::platform {
+class EventStore;
+}
+
+namespace loom::object {
+class ObjectStore;
+}
+
+namespace loom::task {
+class TaskStore;
+}
+
+namespace loom::interaction {
+class ShortcutRegistry;
+}
 
 namespace loom::desktop {
 
@@ -71,6 +91,26 @@ class LoomDesktop {
   // Creates one GLX spatial panel per visible layout region (ADR-0007).
   // Failures are isolated per panel: the desktop keeps its Cairo fallback.
   void init_spatial_panels();
+
+  // ADR-0008: binds the bootstrap-owned event store used by the timeline
+  // region. The desktop never owns or closes the store; passing nullptr is
+  // valid (tests) and keeps the timeline in its placeholder state.
+  void set_event_store(loom::platform::EventStore* store);
+
+  // Region content sources (ADR-0008 follow-up): navigation/context/timeline
+  // read the bootstrap-owned object and task stores. nullptr is valid.
+  void set_content_stores(loom::object::ObjectStore* objects,
+                          loom::task::TaskStore* tasks);
+
+  // Workspace root used by the refresh shortcut (F4) to rescan objects.
+  void set_workspace_root(const std::string& root);
+  const std::string& workspace_root() const { return workspace_root_; }
+
+  // Desktop profile (plain key=value text). Applied on boot and updated by
+  // command-mode changes so a startx session keeps its settings.
+  void set_profile_path(const std::string& path);
+  void set_theme(int theme);  // 0 dark, 1 neon, 2 paper
+  void set_camera_speed_scale(double scale);
 
   // Moves/resizes GLX panels after a layout change.
   void sync_spatial_panels();
@@ -180,6 +220,26 @@ class LoomDesktop {
   void build_panel_scene(int index, graphics3d::Scene& scene,
                          graphics3d::Camera& camera);
   void update_panel_scene(int index, double time_seconds);
+  // ADR-0008 timeline view: rebuilds the event-driven scene at a throttled
+  // cadence and routes pointer/key events that target the timeline panel.
+  void refresh_timeline_panel(bool force);
+  void refresh_navigation_panel();
+  void refresh_context_panel();
+  void refresh_central_panel();
+  void update_header_hud();
+  void update_timeline_hud();
+  void enter_command_mode();
+  void leave_command_mode();
+  void update_command_hud();
+  void exec_command(const std::string& line);
+  void reload_content();
+  void apply_theme(int theme);
+  void save_profile();
+  void handle_spatial_event(XEvent& event);
+  void handle_desktop_key(XEvent& event);
+  void install_shortcut_grabs();
+  void rescan_workspace();
+  int spatial_panel_for_window(Window window) const;
 
   x11::DisplayConnection display_;
   std::string title_;
@@ -245,6 +305,46 @@ class LoomDesktop {
   std::vector<SpatialPanelState> spatial_panels_;
   bool spatial_enabled_ = false;
   std::chrono::steady_clock::time_point spatial_start_time_;
+
+  // ADR-0008: timeline region state (index 4). The view keeps a time window
+  // and center in event-time milliseconds; replay advances a cursor instead
+  // of following the newest event.
+  struct TimelineViewState {
+    int64_t window_ms = 10 * 60 * 1000;
+    int64_t center_ms = 0;
+    bool replay = false;
+    double replay_cursor_ms = 0;
+    std::string selected_event_id;
+    bool dragging = false;
+    int drag_start_x = 0;
+    int drag_last_x = 0;
+    int down_x = 0;
+    int down_y = 0;
+    bool moved = false;
+    bool initialized = false;
+    std::chrono::steady_clock::time_point last_refresh;
+    std::vector<loom::platform::EventEnvelope> events;
+  };
+  TimelineViewState timeline_;
+  loom::platform::EventStore* event_store_ = nullptr;
+  double last_timeline_elapsed_ = 0.0;
+
+  // Region content sources and the bounded workspace scan root.
+  loom::object::ObjectStore* object_store_ = nullptr;
+  loom::task::TaskStore* task_store_ = nullptr;
+  std::string workspace_root_;
+  std::vector<loom::object::Object> objects_;
+  std::vector<loom::task::Task> tasks_;
+  int selected_object_ = -1;
+  std::unique_ptr<loom::interaction::ShortcutRegistry> shortcuts_;
+  std::chrono::steady_clock::time_point last_overview_refresh_;
+  std::string header_message_;
+  std::chrono::steady_clock::time_point header_message_until_;
+  bool command_mode_ = false;
+  std::string command_buffer_;
+  int theme_ = 0;
+  double camera_speed_scale_ = 1.0;
+  std::string profile_path_;
 };
 
 }  // namespace loom::desktop

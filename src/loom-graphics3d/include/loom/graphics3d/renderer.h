@@ -45,11 +45,22 @@ class SpatialRenderer {
   // The bytes are copied and uploaded lazily on the next render frame.
   void set_hud_texture(const uint8_t* rgba, int width, int height);
 
+  // Visual style preset: 0=dark, 1=neon, 2=paper. Applies to every panel
+  // owned by this renderer (background, grid and node palette).
+  void set_theme(int theme);
+  int theme() const { return theme_; }
+
   void resize(int width, int height);
 
   // Picks the node nearest to the projected screen point (NDC) and selects
   // it; returns true on a valid pick.
   bool pick_node(float ndc_x, float ndc_y);
+
+  // Same projection test against an externally owned camera/scene pair (used
+  // by embedded desktop panels whose scene is not the renderer-owned one).
+  // Pure math: no GL state is changed; returns the picked node id.
+  bool pick_node_in(const Camera& camera, const Scene& scene, float ndc_x,
+                    float ndc_y, std::string& picked_id);
 
   // Capability / diagnostics.
   GLContext& context() { return context_; }
@@ -86,6 +97,7 @@ class SpatialRenderer {
   int hud_height_ = 0;
   int hud_target_height_ = 20;
   bool hud_dirty_ = false;
+  int theme_ = 0;
 
   loom::x11::DisplayConnection display_;
   Window window_ = 0;

@@ -21,4 +21,7 @@ target_link_libraries(loom-desktop-core PUBLIC
   loom-platform
   loom-graphics
   loom-graphics3d
+  loom-object
+  loom-task
+  loom-interaction
 )

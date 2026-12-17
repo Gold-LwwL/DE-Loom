@@ -9,6 +9,12 @@ void Scene::add_node(const ObjectSpec& spec) {
   nodes_.push_back(Node{spec});
 }
 
+void Scene::clear() {
+  nodes_.clear();
+  connections_.clear();
+  selected_id_ = -1;
+}
+
 bool Scene::has_node(int id) const {
   return id >= 0 && std::find_if(nodes_.begin(), nodes_.end(),
                                   [id](const Node& n) { return n.spec.id == std::to_string(id); }) !=
@@ -112,7 +118,16 @@ const std::vector<std::pair<int, int>>& Scene::connections() const {
 }
 
 bool Scene::select_node_by_id(const std::string& id, bool selected) {
-  selected_id_ = (selected && !id.empty()) ? std::stoi(id) : -1;
+  if (!selected || id.empty()) {
+    selected_id_ = -1;
+  } else {
+    try {
+      selected_id_ = std::stoi(id);
+    } catch (const std::exception&) {
+      // Non-numeric ids (e.g. named markers) have no integer selection id.
+      selected_id_ = -1;
+    }
+  }
   for (auto& n : nodes_) {
     n.spec.selected = selected && n.spec.id == id;
   }

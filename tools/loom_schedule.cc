@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -49,13 +50,16 @@ class CliWorker : public loom::schedule::Worker {
 }  // namespace
 
 int main(int argc, char** argv) {
+  const char* home = ::getenv("HOME");
+  const std::string store_dir =
+      std::string(home != nullptr ? home : ".") + "/.loom/state";
   std::error_code ec;
-  if (::access("/tmp/loom-p5", X_OK) != 0) ::mkdir("/tmp/loom-p5", 0755);
+  std::filesystem::create_directories(store_dir, ec);
 
   loom::platform::EventStore events;
-  events.open("/tmp/loom-p5/events.db");
+  events.open(store_dir + "/loom-events.db");
   loom::task::TaskStore tasks;
-  tasks.open("/tmp/loom-p5/tasks.db");
+  tasks.open(store_dir + "/loom-tasks.db");
   loom::schedule::Scheduler sched(tasks, 2);
 
   std::vector<std::string> args;

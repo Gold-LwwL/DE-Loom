@@ -13,25 +13,40 @@ namespace loom::graphics3d {
 
 namespace {
 
-void node_color(int color, float out[3]) {
-  switch (color) {
-    case 1:
-      out[0] = 0.24f;
-      out[1] = 0.78f;
-      out[2] = 0.55f;
-      break;
-    case 2:
-      out[0] = 0.95f;
-      out[1] = 0.43f;
-      out[2] = 0.28f;
-      break;
-    case 0:
-    default:
-      out[0] = 0.20f;
-      out[1] = 0.62f;
-      out[2] = 0.95f;
-      break;
+struct ThemePalette {
+  float background[3];
+  float grid[3];
+  float nodes[3][3];
+};
+
+const ThemePalette& theme_palette(int theme) {
+  static const ThemePalette kDark = {
+      {0.035f, 0.045f, 0.065f},
+      {0.20f, 0.30f, 0.42f},
+      {{0.20f, 0.62f, 0.95f}, {0.24f, 0.78f, 0.55f}, {0.95f, 0.43f, 0.28f}}};
+  static const ThemePalette kNeon = {
+      {0.02f, 0.01f, 0.06f},
+      {0.35f, 0.15f, 0.55f},
+      {{0.10f, 0.95f, 0.95f}, {0.70f, 0.20f, 0.95f}, {1.00f, 0.30f, 0.60f}}};
+  static const ThemePalette kPaper = {
+      {0.92f, 0.92f, 0.90f},
+      {0.55f, 0.58f, 0.62f},
+      {{0.20f, 0.42f, 0.75f}, {0.22f, 0.60f, 0.40f}, {0.85f, 0.35f, 0.20f}}};
+  if (theme == 1) {
+    return kNeon;
   }
+  if (theme == 2) {
+    return kPaper;
+  }
+  return kDark;
+}
+
+void node_color(int theme, int color, float out[3]) {
+  const ThemePalette& palette = theme_palette(theme);
+  const int index = (color >= 0 && color < 3) ? color : 0;
+  out[0] = palette.nodes[index][0];
+  out[1] = palette.nodes[index][1];
+  out[2] = palette.nodes[index][2];
 }
 
 void draw_unit_cube() {
@@ -278,7 +293,9 @@ bool SpatialRenderer::render_frame(Camera& camera, Scene& scene) {
 
   glEnable(GL_DEPTH_TEST);
   glDepthFunc(GL_LEQUAL);
-  glClearColor(0.035f, 0.045f, 0.065f, 1.0f);
+  const ThemePalette& clear_palette = theme_palette(theme_);
+  glClearColor(clear_palette.background[0], clear_palette.background[1],
+               clear_palette.background[2], 1.0f);
   glClearDepth(1.0);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -301,6 +318,10 @@ void SpatialRenderer::set_hud_texture(const uint8_t* rgba, int width,
   hud_height_ = height;
   hud_target_height_ = std::min(24, std::max(12, height));
   hud_dirty_ = true;
+}
+
+void SpatialRenderer::set_theme(int theme) {
+  theme_ = (theme >= 0 && theme <= 2) ? theme : 0;
 }
 
 bool SpatialRenderer::upload_hud_texture() {
@@ -329,7 +350,7 @@ void SpatialRenderer::draw_hud(int width, int height) {
     return;
   }
   const float hud_height =
-      std::min(static_cast<float>(height) * 0.30f,
+      std::min(static_cast<float>(height) * 0.75f,
                static_cast<float>(hud_target_height_));
   const float hud_width =
       hud_height * static_cast<float>(hud_width_) /
@@ -429,7 +450,8 @@ void SpatialRenderer::draw_floor(const Scene& scene) {
   glDisable(GL_LIGHTING);
   glLineWidth(1.0f);
   glBegin(GL_LINES);
-  glColor3f(0.20f, 0.30f, 0.42f);
+  const ThemePalette& floor_palette = theme_palette(theme_);
+  glColor3f(floor_palette.grid[0], floor_palette.grid[1], floor_palette.grid[2]);
   for (double x = min_x; x <= max_x + 1e-6; x += step_x) {
     glVertex3f(static_cast<float>(x), 0.0f, static_cast<float>(min_z));
     glVertex3f(static_cast<float>(x), 0.0f, static_cast<float>(max_z));
@@ -475,7 +497,7 @@ void SpatialRenderer::draw_connections(const Scene& scene) {
 
 void SpatialRenderer::draw_cube(const ObjectSpec& spec) {
   float color[3] = {0.2f, 0.62f, 0.95f};
-  node_color(spec.color, color);
+  node_color(theme_, spec.color, color);
   glColor3f(color[0], color[1], color[2]);
   glPushMatrix();
   glTranslatef(static_cast<float>(spec.position[0]),
@@ -552,6 +574,42 @@ bool SpatialRenderer::pick_node(float ndc_x, float ndc_y) {
     return true;
   }
   return false;
+}
+
+bool SpatialRenderer::pick_node_in(const Camera& camera, const Scene& scene,
+                                   float ndc_x, float ndc_y,
+                                   std::string& picked_id) {
+  picked_id.clear();
+  Camera probe = camera;
+  probe.update_view();
+  probe.update_projection();
+  float clip_matrix[16] = {0};
+  multiply_matrices(probe.projection_buffer().data(),
+                    probe.view_buffer().data(), clip_matrix);
+
+  double best = 1e30;
+  for (const auto& node : scene.nodes()) {
+    const float x = static_cast<float>(node.spec.position[0]);
+    const float y = static_cast<float>(node.spec.position[1]);
+    const float z = static_cast<float>(node.spec.position[2]);
+    const float cx = clip_matrix[0] * x + clip_matrix[4] * y +
+                     clip_matrix[8] * z + clip_matrix[12];
+    const float cy = clip_matrix[1] * x + clip_matrix[5] * y +
+                     clip_matrix[9] * z + clip_matrix[13];
+    const float cw = clip_matrix[3] * x + clip_matrix[7] * y +
+                     clip_matrix[11] * z + clip_matrix[15];
+    if (cw == 0.0f) {
+      continue;
+    }
+    const double dx = cx / cw - ndc_x;
+    const double dy = cy / cw - ndc_y;
+    const double distance = dx * dx + dy * dy;
+    if (distance < best) {
+      best = distance;
+      picked_id = node.spec.id;
+    }
+  }
+  return !picked_id.empty();
 }
 
 void SpatialRenderer::resize(int width, int height) {

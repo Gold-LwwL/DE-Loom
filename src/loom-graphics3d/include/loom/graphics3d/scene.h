@@ -32,6 +32,9 @@ class Scene {
 
   void add_node(const ObjectSpec& spec);
 
+  // Removes all nodes and connections (data-driven views rebuild the scene).
+  void clear();
+
   int node_count() const { return nodes_.size(); }
   bool has_node(int id) const;
 

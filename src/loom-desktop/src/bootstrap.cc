@@ -2,14 +2,20 @@
 
 #include "loom/desktop/input_method.h"
 
+#include "loom/object/object_store.h"
+#include "loom/object/scanner.h"
+#include "loom/task/task_store.h"
+
 #include <X11/Xutil.h>
 
 #include <filesystem>
+#include <chrono>
 #include <cstdio>
 #include <string>
 
 #include <system_error>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace loom::desktop {
 
@@ -27,6 +33,27 @@ std::string expand_tilde(const std::string& path) {
   return path;
 }
 
+// Best-effort project source directory derived from the running binary
+// (<project>/build/tools/loom-desktop). Unlike getcwd(), this is stable when
+// startx launches the desktop from an unrelated working directory (for example
+// /tmp).
+std::string bundled_project_source() {
+  char exe[4096];
+  const ssize_t length = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (length <= 0) {
+    return std::string();
+  }
+  exe[length] = '\0';
+  const std::filesystem::path binary(exe);
+  const std::filesystem::path project =
+      binary.parent_path().parent_path().parent_path();
+  const std::filesystem::path source = project / "src";
+  if (!source.empty() && ::access(source.c_str(), X_OK) == 0) {
+    return source.string();
+  }
+  return std::string();
+}
+
 }  // namespace
 
 int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
@@ -36,6 +63,12 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
                             : expand_tilde(config.log_dir);
   std::string log_dir_expanded = expand_tilde(log_dir);
   std::string log_file = log_dir_expanded + "/loom.log";
+
+  const char* profile_env = std::getenv("LOOM_PROFILE");
+  const std::string profile_path =
+      profile_env != nullptr && profile_env[0] != '\0'
+          ? expand_tilde(profile_env)
+          : log_dir_expanded + "/profile.conf";
 
   Logging logging(log_file, "loom-boot");
 
@@ -53,6 +86,8 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
   // (persistence must exist for diagnostics/recovery).
   loom::platform::EventStore events;
   loom::platform::QuestionStore questions;
+  loom::object::ObjectStore objects;
+  loom::task::TaskStore tasks;
   std::string store_dir = log_dir + "/state";
   store_dir = expand_tilde(store_dir);
   // Create the storage directory if needed; existing paths (file, dir) are
@@ -71,6 +106,31 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
     events.close();
     return 2;
   }
+  // Desktop regions read the same object/task stores; failures degrade to
+  // empty panels instead of blocking the session.
+  if (!objects.open(store_dir + "/loom-objects.db")) {
+    logging.warn("object store open failed; navigation stays empty");
+  }
+  if (!tasks.open(store_dir + "/loom-tasks.db")) {
+    logging.warn("task store open failed; timeline shows events only");
+  } else {
+    tasks.set_event_sink([&events](const std::string& type,
+                                   const std::string& payload) {
+      loom::platform::EventEnvelope envelope;
+      const auto now_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
+      envelope.event_id = "task-" + type + "-" + std::to_string(now_ms);
+      envelope.event_type = "task." + type;
+      envelope.schema_version = 1;
+      envelope.occurred_at_ms = now_ms;
+      envelope.observed_at_ms = now_ms;
+      envelope.source_id = "loom-task";
+      envelope.payload = payload;
+      events.add_event(envelope);
+    });
+  }
 
   // Font check: verify the X font server is reachable with a standard font.
   // Full rendering stays in P2; this guards the font infrastructure.
@@ -85,9 +145,73 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
     }
 
     LoomDesktop desktop(config, &logging);
+    // Desktop profile (theme/speed/scan_root) is applied once here; later
+    // changes are written back to this file by command mode.
+    desktop.set_profile_path(profile_path);
+    std::string scan_root = [&]() -> std::string {
+      const char* env = std::getenv("LOOM_SCAN_ROOT");
+      if (env != nullptr && env[0] != '\0') {
+        return std::string(env);
+      }
+      if (!desktop.workspace_root().empty()) {
+        return desktop.workspace_root();
+      }
+      const std::string bundled = bundled_project_source();
+      if (!bundled.empty()) {
+        return bundled;
+      }
+      char cwd[4096];
+      if (::getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return std::string();
+      }
+      std::string root(cwd);
+      root += "/src";
+      if (::access(root.c_str(), X_OK) != 0) {
+        root = cwd;
+      }
+      return root;
+    }();
+    if (!scan_root.empty() && ::access(scan_root.c_str(), X_OK) == 0) {
+      loom::object::ScanOptions options;
+      options.max_entries = 4000;
+      loom::object::Scanner scanner(options);
+      const loom::object::ScanReport report = scanner.scan(scan_root, "fs:");
+      std::vector<loom::object::Object> scanned = report.objects;
+      std::vector<loom::object::ScanError> errors = report.errors;
+      std::vector<std::string> notes = report.notes;
+      objects.apply_objects(scanned, errors, notes);
+      logging.info("workspace scan " + scan_root + ": objects=" +
+                   std::to_string(scanned.size()) + " errors=" +
+                   std::to_string(errors.size()));
+    }
+    // ADR-0008: the timeline region reads the same SQLite event store that
+    // the rest of the session uses; the desktop never owns it.
+    desktop.set_event_store(&events);
+    desktop.set_content_stores(&objects, &tasks);
+    desktop.set_workspace_root(scan_root);
     desktop.create_layout();
     desktop.init_graphics();
     desktop.embed_xterm();
+
+    // Record a real startup fact so the timeline view has an initial event.
+    {
+      loom::platform::EventEnvelope started;
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      started.event_id = "loom-desktop-start-" + std::to_string(now_ms);
+      started.event_type = "loom.desktop.started";
+      started.schema_version = 1;
+      started.occurred_at_ms = now_ms;
+      started.observed_at_ms = now_ms;
+      started.source_id = "loom-desktop";
+      started.payload = "{}";
+      if (events.add_event(started)) {
+        logging.info("event store: desktop start recorded");
+      } else {
+        logging.warn("event store: failed to record desktop start");
+      }
+    }
 
     bool closed = desktop.pump_until_close(close_after_ms);
 
@@ -99,12 +223,16 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
     }
     events.close();
     questions.close();
+    objects.close();
+    tasks.close();
     logging.info("clean exit" + std::string(closed ? "" : " (error)"));
     return closed ? 0 : 1;
   } catch (const std::exception& error) {
     logging.error(std::string("bootstrap exception: ") + error.what());
     events.close();
     questions.close();
+    objects.close();
+    tasks.close();
     return 2;
   }
 }
