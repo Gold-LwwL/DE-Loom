@@ -30,6 +30,10 @@ add_executable(test_editor test_editor.cc)
 add_executable(test_integration test_integration.cc)
 add_executable(test_schema_migration test_schema_migration.cc)
 add_executable(test_runtime test_runtime.cc)
+add_executable(test_session_runtime test_session_runtime.cc)
+target_link_libraries(test_session_runtime PRIVATE loom-desktop-core)
+add_executable(test_desktop_e2e test_desktop_e2e.cc)
+target_link_libraries(test_desktop_e2e PRIVATE loom-desktop-core)
 
 target_link_libraries(test_graphics PRIVATE loom-graphics)
 
@@ -63,6 +67,8 @@ add_test(NAME editor COMMAND test_editor)
 add_test(NAME integration COMMAND test_integration)
 add_test(NAME schema_migration COMMAND test_schema_migration)
 add_test(NAME runtime COMMAND test_runtime)
+add_test(NAME session_runtime COMMAND test_session_runtime)
+add_test(NAME desktop_e2e COMMAND test_desktop_e2e)
 
 # X11 integration wrappers (P0-F): run the X11 tooling only when a DISPLAY
 # is available and the tool exists; otherwise SKIP so the suite remains

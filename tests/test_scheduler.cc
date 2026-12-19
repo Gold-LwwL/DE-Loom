@@ -74,6 +74,15 @@ std::string create_task(loom::task::TaskStore& tasks, const std::string& name) {
   return tasks.create_task(task, "test");
 }
 
+void approve_task(loom::task::TaskStore& tasks, const std::string& id) {
+  tasks.transition_task(id, loom::task::TaskState::Draft,
+                        loom::task::TaskState::Validating, "test", "test");
+  tasks.transition_task(id, loom::task::TaskState::Validating,
+                        loom::task::TaskState::Ready, "test", "test");
+  tasks.transition_task(id, loom::task::TaskState::Ready,
+                        loom::task::TaskState::Approved, "test", "test");
+}
+
 int test_parallel_and_dependencies() {
   Fixture fx;
   loom::schedule::Scheduler sched(fx.tasks, 2);
@@ -81,6 +90,9 @@ int test_parallel_and_dependencies() {
   const std::string a_id = create_task(fx.tasks, "a");
   const std::string b_id = create_task(fx.tasks, "b");
   const std::string c_id = create_task(fx.tasks, "c");
+  approve_task(fx.tasks, a_id);
+  approve_task(fx.tasks, b_id);
+  approve_task(fx.tasks, c_id);
 
   std::atomic<int> peak{0};
   std::atomic<int> current{0};
@@ -138,6 +150,7 @@ int test_parallel_and_dependencies() {
 int test_state_persistence_and_recovery() {
   Fixture fx;
   const std::string id = create_task(fx.tasks, "persist");
+  approve_task(fx.tasks, id);
 
   loom::schedule::Scheduler sched(fx.tasks, 1);
   loom::schedule::ExecutionRequest req;
