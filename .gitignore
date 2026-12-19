@@ -1,5 +1,10 @@
 build/
 build-asan/
+__pycache__/
+*.swp
+*.swo
+*.swn
+tools/loom_http_desktop.py
 *.o
 *.obj
 *.a

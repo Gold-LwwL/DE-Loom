@@ -50,6 +50,28 @@ class SpatialRenderer {
   void set_theme(int theme);
   int theme() const { return theme_; }
 
+  // Optional per-role color overrides on top of the theme palette.
+  // role: 0=background, 1=grid, 2..4=node colors (info/warn/alert).
+  void set_color_override(int role, float red, float green, float blue);
+  void clear_color_overrides();
+
+  // Animated "marching ants" border around a rectangle (screen space). Used
+  // by the central region so the active workspace is visible even when an
+  // embedded application covers most of the viewport.
+  void set_border_enabled(bool enabled);
+  void set_border_rect(int x, int y, int width, int height);
+  // The marching-ants phase only advances while the region has focus.
+  void set_border_animated(bool enabled);
+
+  // Timeline surface: an RGBA image (top-down rows) drawn full-screen over
+  // the timeline panel. The desktop renders divisions, lanes, labels and
+  // markers with Cairo/Pango so text and icons stay readable.
+  void set_timeline_surface(const uint8_t* rgba, int width, int height);
+
+  // 3D decorations (floor, axes, connections, nodes) can be disabled for
+  // panels that only show a flat surface (the timeline region).
+  void set_decorations_enabled(bool enabled);
+
   void resize(int width, int height);
 
   // Picks the node nearest to the projected screen point (NDC) and selects
@@ -85,6 +107,9 @@ class SpatialRenderer {
   void draw_cube(const ObjectSpec& spec);
   void draw_floor(const Scene& scene);
   void draw_hud(int width, int height);
+  void draw_border(int width, int height);
+  void draw_timeline(int width, int height);
+  bool upload_timeline_texture();
   bool upload_hud_texture();
 
   loom::x11::DisplayConnection& active_display();
@@ -98,6 +123,21 @@ class SpatialRenderer {
   int hud_target_height_ = 20;
   bool hud_dirty_ = false;
   int theme_ = 0;
+  float color_overrides_[5][3] = {};
+  bool color_override_active_[5] = {};
+  bool border_enabled_ = false;
+  bool border_animated_ = false;
+  int border_x_ = 0;
+  int border_y_ = 0;
+  int border_w_ = 0;
+  int border_h_ = 0;
+  float border_phase_ = 0.0f;
+  GLuint timeline_texture_ = 0;
+  std::vector<uint8_t> timeline_data_;
+  int timeline_width_ = 0;
+  int timeline_height_ = 0;
+  bool timeline_dirty_ = false;
+  bool decorations_enabled_ = true;
 
   loom::x11::DisplayConnection display_;
   Window window_ = 0;

@@ -83,6 +83,31 @@ class LoomDesktop {
   // process with the policy. Application switching (P0-C).
   void embed_application(const std::string& label);
 
+  // Embeds the application recorded in the profile (`central_app`), if any.
+  // Used at startup so the central viewport restores the user's choice
+  // instead of always launching xterm.
+  void embed_central_application();
+
+  // Detaches and hides every embedded client, leaving the central viewport
+  // to the pure 3D scene.
+  void close_embedded_applications();
+
+  // Moves the X input focus to the current embedded application (or back to
+  // the desktop main window when no app is embedded). Keeps keyboard input
+  // flowing into vim/emacs while the central viewport is active.
+  void focus_embedded_application();
+
+  // Named launch box: environment variables, command and arguments used to
+  // start an application into the central viewport (`box <name> run`).
+  struct LaunchBox {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> envs;
+    std::string command;
+    std::vector<std::string> args;
+  };
+  LaunchBox* find_box(const std::string& name);
+  LaunchBox& ensure_box(const std::string& name);
+
   // Initializes the P2 graphics layer: layout engine, Cairo/Pango renderer
   // for region windows, frame statistics, display roles and a background
   // monitor scan (never blocks the UI event loop).
@@ -230,10 +255,17 @@ class LoomDesktop {
   void update_timeline_hud();
   void enter_command_mode();
   void leave_command_mode();
+  void open_help(const std::string& topic);
+  void close_help();
   void update_command_hud();
   void exec_command(const std::string& line);
   void reload_content();
   void apply_theme(int theme);
+  void record_event(const std::string& type, const std::string& payload,
+                    loom::platform::Severity severity =
+                        loom::platform::Severity::Info);
+  void apply_color_overrides();
+  void apply_font_size();
   void save_profile();
   void handle_spatial_event(XEvent& event);
   void handle_desktop_key(XEvent& event);
@@ -272,6 +304,22 @@ class LoomDesktop {
   // Embedded application target window ids (ownership tracked for safe
   // teardown; only PIDs are signalled on cleanup_own()).
   std::vector<uint64_t> embedded_targets_;
+
+  // Window id -> launched process id, so `app close` / F8 can terminate the
+  // programs Loom started (never unrelated processes).
+  std::vector<std::pair<uint64_t, pid_t>> embedded_pids_;
+
+  // Label of the application shown in the central viewport; persisted as
+  // `central_app` in the desktop profile ("" = no embedded app).
+  std::string central_app_;
+
+  // Embedded-app geometry: "full" (fill the host region) or "half" (keep
+  // margins for auxiliary content). Persisted as `central_span`.
+  std::string central_span_{"full"};
+
+  // Which region hosts the embedded application: 1=navigation (left),
+  // 2=central, 3=context (right). Persisted as `dock`.
+  int dock_host_ = 2;
 
   // P0-D monitor/UI lifecycle separation: the monitor scan thread stores the
   // latest scan result when it detects a display change and signals the UI
@@ -324,10 +372,29 @@ class LoomDesktop {
     bool initialized = false;
     std::chrono::steady_clock::time_point last_refresh;
     std::vector<loom::platform::EventEnvelope> events;
+    // Marker positions (normalized x, lane) rebuilt with the surface so
+    // pointer hits can be mapped back to events without a 3D scene.
+    struct MarkState {
+      double x = 0.0;
+      int lane = 0;
+      int color = 0;
+      int shape = 0;
+    };
+    std::vector<MarkState> marks;
   };
   TimelineViewState timeline_;
   loom::platform::EventStore* event_store_ = nullptr;
   double last_timeline_elapsed_ = 0.0;
+
+  // Embedded application runs shown as intervals on the timeline (one
+  // interval per launch, closed on exit/close). Kept in memory for the
+  // session; the event store records the audit trail separately.
+  struct AppRun {
+    std::string label;
+    int64_t start_ms = 0;
+    int64_t end_ms = 0;
+  };
+  std::vector<AppRun> app_runs_;
 
   // Region content sources and the bounded workspace scan root.
   loom::object::ObjectStore* object_store_ = nullptr;
@@ -342,8 +409,16 @@ class LoomDesktop {
   std::chrono::steady_clock::time_point header_message_until_;
   bool command_mode_ = false;
   std::string command_buffer_;
+  bool help_open_ = false;
+  std::string help_topic_;
+  int saved_header_height_ = 30;
   int theme_ = 0;
+  int font_size_ = 14;
   double camera_speed_scale_ = 1.0;
+  float override_colors_[5][3] = {};
+  bool override_active_[5] = {};
+  uint64_t event_counter_ = 0;
+  std::vector<LaunchBox> boxes_;
   std::string profile_path_;
 };
 

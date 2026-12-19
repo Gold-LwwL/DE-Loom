@@ -41,8 +41,31 @@ const ThemePalette& theme_palette(int theme) {
   return kDark;
 }
 
-void node_color(int theme, int color, float out[3]) {
-  const ThemePalette& palette = theme_palette(theme);
+ThemePalette effective_palette(int theme, const float overrides[5][3],
+                               const bool active[5]) {
+  ThemePalette palette = theme_palette(theme);
+  if (active[0]) {
+    for (int channel = 0; channel < 3; ++channel) {
+      palette.background[channel] = overrides[0][channel];
+    }
+  }
+  if (active[1]) {
+    for (int channel = 0; channel < 3; ++channel) {
+      palette.grid[channel] = overrides[1][channel];
+    }
+  }
+  for (int node = 0; node < 3; ++node) {
+    if (!active[2 + node]) {
+      continue;
+    }
+    for (int channel = 0; channel < 3; ++channel) {
+      palette.nodes[node][channel] = overrides[2 + node][channel];
+    }
+  }
+  return palette;
+}
+
+void node_color(const ThemePalette& palette, int color, float out[3]) {
   const int index = (color >= 0 && color < 3) ? color : 0;
   out[0] = palette.nodes[index][0];
   out[1] = palette.nodes[index][1];
@@ -293,19 +316,42 @@ bool SpatialRenderer::render_frame(Camera& camera, Scene& scene) {
 
   glEnable(GL_DEPTH_TEST);
   glDepthFunc(GL_LEQUAL);
-  const ThemePalette& clear_palette = theme_palette(theme_);
+  const ThemePalette clear_palette =
+      effective_palette(theme_, color_overrides_, color_override_active_);
   glClearColor(clear_palette.background[0], clear_palette.background[1],
                clear_palette.background[2], 1.0f);
   glClearDepth(1.0);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-  draw_floor(scene);
-  draw_axes(scene);
-  draw_connections(scene);
-  draw_nodes(scene);
+  if (!decorations_enabled_) {
+    // Flat-surface panels (timeline) keep only the clear color; their 2D
+    // content is drawn by draw_timeline() below.
+  } else {
+    draw_floor(scene);
+    draw_axes(scene);
+    draw_connections(scene);
+    draw_nodes(scene);
+  }
   draw_hud(width, height);
+  draw_border(width, height);
+  draw_timeline(width, height);
 
   return context_.swap_buffers();
+}
+
+void SpatialRenderer::set_timeline_surface(const uint8_t* rgba, int width,
+                                           int height) {
+  if (rgba == nullptr || width <= 0 || height <= 0) {
+    return;
+  }
+  timeline_data_.assign(rgba, rgba + static_cast<std::size_t>(width) * height * 4);
+  timeline_width_ = width;
+  timeline_height_ = height;
+  timeline_dirty_ = true;
+}
+
+void SpatialRenderer::set_decorations_enabled(bool enabled) {
+  decorations_enabled_ = enabled;
 }
 
 void SpatialRenderer::set_hud_texture(const uint8_t* rgba, int width,
@@ -316,12 +362,206 @@ void SpatialRenderer::set_hud_texture(const uint8_t* rgba, int width,
   hud_data_.assign(rgba, rgba + static_cast<size_t>(width) * height * 4);
   hud_width_ = width;
   hud_height_ = height;
-  hud_target_height_ = std::min(24, std::max(12, height));
+  hud_target_height_ = std::min(320, std::max(12, height));
   hud_dirty_ = true;
 }
 
 void SpatialRenderer::set_theme(int theme) {
   theme_ = (theme >= 0 && theme <= 2) ? theme : 0;
+}
+
+void SpatialRenderer::set_color_override(int role, float red, float green,
+                                         float blue) {
+  if (role < 0 || role >= 5) {
+    return;
+  }
+  color_overrides_[role][0] = std::max(0.0f, std::min(1.0f, red));
+  color_overrides_[role][1] = std::max(0.0f, std::min(1.0f, green));
+  color_overrides_[role][2] = std::max(0.0f, std::min(1.0f, blue));
+  color_override_active_[role] = true;
+}
+
+void SpatialRenderer::clear_color_overrides() {
+  for (int role = 0; role < 5; ++role) {
+    color_override_active_[role] = false;
+  }
+}
+
+void SpatialRenderer::set_border_enabled(bool enabled) {
+  border_enabled_ = enabled;
+}
+
+void SpatialRenderer::set_border_rect(int x, int y, int width, int height) {
+  border_x_ = x;
+  border_y_ = y;
+  border_w_ = width;
+  border_h_ = height;
+}
+
+void SpatialRenderer::set_border_animated(bool enabled) {
+  border_animated_ = enabled;
+}
+
+// Marching-ants style border: short dashes distributed along the rectangle
+// perimeter, scrolling with `border_phase_` and modulated in brightness so
+// the active workspace reads as "alive".
+void SpatialRenderer::draw_border(int width, int height) {
+  if (!border_enabled_) {
+    return;
+  }
+  const int bx = border_x_;
+  const int by = border_y_;
+  const int bw = border_w_ > 0 ? border_w_ : width;
+  const int bh = border_h_ > 0 ? border_h_ : height;
+  if (bw <= 8 || bh <= 8) {
+    return;
+  }
+  const float left = static_cast<float>(bx) + 1.5f;
+  const float top = static_cast<float>(by) + 1.5f;
+  const float right = static_cast<float>(bx + bw) - 1.5f;
+  const float bottom = static_cast<float>(by + bh) - 1.5f;
+  const float per = 2.0f * ((right - left) + (bottom - top));
+  if (per <= 1.0f) {
+    return;
+  }
+
+  glMatrixMode(GL_PROJECTION);
+  glPushMatrix();
+  glLoadIdentity();
+  glOrtho(0.0, static_cast<double>(width), static_cast<double>(height), 0.0,
+          -1.0, 1.0);
+  glMatrixMode(GL_MODELVIEW);
+  glPushMatrix();
+  glLoadIdentity();
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_LIGHTING);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  glLineWidth(2.0f);
+
+  const int dashes = 64;
+  const float step = per / static_cast<float>(dashes);
+  const float dash_len = step * 0.55f;
+  if (border_animated_) {
+    border_phase_ = std::fmod(border_phase_ + 1.6f, per);
+  }
+  const float offset = border_phase_;
+  const float w = right - left;
+  const float h = bottom - top;
+  auto point_at = [&](float s, float& px, float& py) {
+    float t = std::fmod(s, per);
+    if (t < 0.0f) {
+      t += per;
+    }
+    if (t < w) {
+      px = left + t;
+      py = top;
+      return;
+    }
+    t -= w;
+    if (t < h) {
+      px = right;
+      py = top + t;
+      return;
+    }
+    t -= h;
+    if (t < w) {
+      px = right - t;
+      py = bottom;
+      return;
+    }
+    t -= w;
+    px = left;
+    py = bottom - t;
+  };
+
+  for (int index = 0; index < dashes; ++index) {
+    const float start = static_cast<float>(index) * step + offset;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float x2 = 0.0f;
+    float y2 = 0.0f;
+    point_at(start, x1, y1);
+    point_at(start + dash_len, x2, y2);
+    const float glow =
+        0.5f + 0.5f * std::sin(static_cast<float>(index) * 0.45f +
+                               border_phase_ * 0.08f);
+    glColor4f(0.10f + 0.25f * glow, 0.85f, 1.0f, 0.35f + 0.60f * glow);
+    glBegin(GL_LINES);
+    glVertex2f(x1, y1);
+    glVertex2f(x2, y2);
+    glEnd();
+  }
+
+  glDisable(GL_BLEND);
+  glEnable(GL_DEPTH_TEST);
+  glMatrixMode(GL_PROJECTION);
+  glPopMatrix();
+  glMatrixMode(GL_MODELVIEW);
+  glPopMatrix();
+}
+
+bool SpatialRenderer::upload_timeline_texture() {
+  if (!timeline_dirty_ || timeline_data_.empty() ||
+      timeline_width_ <= 0 || timeline_height_ <= 0) {
+    return timeline_texture_ != 0;
+  }
+  if (timeline_texture_ == 0) {
+    glGenTextures(1, &timeline_texture_);
+  }
+  glBindTexture(GL_TEXTURE_2D, timeline_texture_);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, timeline_width_, timeline_height_,
+               0, GL_RGBA, GL_UNSIGNED_BYTE, timeline_data_.data());
+  timeline_dirty_ = false;
+  return true;
+}
+
+// The desktop renders the whole timeline (divisions, lanes, labels, icons)
+// with Cairo into an RGBA image; here it is drawn as a screen-space quad.
+void SpatialRenderer::draw_timeline(int width, int height) {
+  if (!upload_timeline_texture() || timeline_texture_ == 0 ||
+      timeline_width_ <= 0 || timeline_height_ <= 0 || width <= 0 ||
+      height <= 0) {
+    return;
+  }
+  glMatrixMode(GL_PROJECTION);
+  glPushMatrix();
+  glLoadIdentity();
+  glOrtho(0.0, static_cast<double>(width), static_cast<double>(height), 0.0,
+          -1.0, 1.0);
+  glMatrixMode(GL_MODELVIEW);
+  glPushMatrix();
+  glLoadIdentity();
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_LIGHTING);
+  glEnable(GL_TEXTURE_2D);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  glBindTexture(GL_TEXTURE_2D, timeline_texture_);
+  glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+  glBegin(GL_QUADS);
+  glTexCoord2f(0.0f, 0.0f);
+  glVertex2f(0.0f, 0.0f);
+  glTexCoord2f(1.0f, 0.0f);
+  glVertex2f(static_cast<float>(width), 0.0f);
+  glTexCoord2f(1.0f, 1.0f);
+  glVertex2f(static_cast<float>(width), static_cast<float>(height));
+  glTexCoord2f(0.0f, 1.0f);
+  glVertex2f(0.0f, static_cast<float>(height));
+  glEnd();
+  glDisable(GL_BLEND);
+  glDisable(GL_TEXTURE_2D);
+  glEnable(GL_DEPTH_TEST);
+  glEnable(GL_LIGHTING);
+  glMatrixMode(GL_MODELVIEW);
+  glPopMatrix();
+  glMatrixMode(GL_PROJECTION);
+  glPopMatrix();
 }
 
 bool SpatialRenderer::upload_hud_texture() {
@@ -350,7 +590,7 @@ void SpatialRenderer::draw_hud(int width, int height) {
     return;
   }
   const float hud_height =
-      std::min(static_cast<float>(height) * 0.75f,
+      std::min(static_cast<float>(height) * 0.95f,
                static_cast<float>(hud_target_height_));
   const float hud_width =
       hud_height * static_cast<float>(hud_width_) /
@@ -450,7 +690,8 @@ void SpatialRenderer::draw_floor(const Scene& scene) {
   glDisable(GL_LIGHTING);
   glLineWidth(1.0f);
   glBegin(GL_LINES);
-  const ThemePalette& floor_palette = theme_palette(theme_);
+  const ThemePalette floor_palette =
+      effective_palette(theme_, color_overrides_, color_override_active_);
   glColor3f(floor_palette.grid[0], floor_palette.grid[1], floor_palette.grid[2]);
   for (double x = min_x; x <= max_x + 1e-6; x += step_x) {
     glVertex3f(static_cast<float>(x), 0.0f, static_cast<float>(min_z));
@@ -497,7 +738,9 @@ void SpatialRenderer::draw_connections(const Scene& scene) {
 
 void SpatialRenderer::draw_cube(const ObjectSpec& spec) {
   float color[3] = {0.2f, 0.62f, 0.95f};
-  node_color(theme_, spec.color, color);
+  const ThemePalette palette =
+      effective_palette(theme_, color_overrides_, color_override_active_);
+  node_color(palette, spec.color, color);
   glColor3f(color[0], color[1], color[2]);
   glPushMatrix();
   glTranslatef(static_cast<float>(spec.position[0]),

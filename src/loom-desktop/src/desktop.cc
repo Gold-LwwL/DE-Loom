@@ -35,6 +35,8 @@
 #include <sstream>
 #include <thread>
 #include <chrono>
+#include <vector>
+#include <utility>
 
 #include <sys/types.h>
 #include <unistd.h>
@@ -43,6 +45,49 @@
 namespace loom::desktop {
 
 namespace {
+
+int color_role_index(const std::string& role);
+bool parse_hex_color(const std::string& text, float out[3]);
+
+// Epoch milliseconds -> local wall-clock text for the timeline surface.
+std::string format_clock_ms(int64_t timestamp_ms, bool with_seconds) {
+  const time_t seconds = static_cast<time_t>(timestamp_ms / 1000);
+  struct tm local {};
+  localtime_r(&seconds, &local);
+  char buffer[32];
+  if (with_seconds) {
+    std::snprintf(buffer, sizeof(buffer), "%02d:%02d:%02d", local.tm_hour,
+                  local.tm_min, local.tm_sec);
+  } else {
+    std::snprintf(buffer, sizeof(buffer), "%02d:%02d", local.tm_hour,
+                  local.tm_min);
+  }
+  return buffer;
+}
+
+// Date granularity used by empty timeline divisions: week / day / month /
+// full date, so the axis always distinguishes year-month-day.
+std::string format_timeline_day(int64_t timestamp_ms, const char* style) {
+  const time_t seconds = static_cast<time_t>(timestamp_ms / 1000);
+  struct tm local {};
+  localtime_r(&seconds, &local);
+  char buffer[40];
+  if (std::strcmp(style, "week") == 0) {
+    static const char* kWeekdays[7] = {"周日", "周一", "周二", "周三",
+                                        "周四", "周五", "周六"};
+    std::snprintf(buffer, sizeof(buffer), "%s", kWeekdays[local.tm_wday]);
+  } else if (std::strcmp(style, "date") == 0) {
+    std::snprintf(buffer, sizeof(buffer), "%02d-%02d", local.tm_mon + 1,
+                  local.tm_mday);
+  } else if (std::strcmp(style, "month") == 0) {
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d", local.tm_year + 1900,
+                  local.tm_mon + 1);
+  } else {
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d",
+                  local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+  }
+  return buffer;
+}
 
 constexpr const char* kLayoutNames[5] = {"header", "navigation", "central",
                                           "context", "timeline"};
@@ -499,13 +544,14 @@ bool LoomDesktop::adjust_layout_region(const std::string& name, int size) {
 }
 
 void LoomDesktop::application_rect(int& x, int& y, int& w, int& h) const {
-  const LayoutContainer& central = layout_[kCentralIndex];
-  int title_h = std::min(26, std::max(14, central.h / 12));
-  const int margin_left = 12;
-  const int margin_right = std::max(120, central.w / 6);
-  const int margin_bottom = 46;
+  const LayoutContainer& central = layout_[dock_host_];
+  const bool full = central_span_ == "full";
+  int title_h = full ? 0 : std::min(26, std::max(14, central.h / 12));
+  const int margin_left = full ? 6 : 12;
+  const int margin_right = full ? 6 : std::max(120, central.w / 6);
+  const int margin_bottom = full ? 6 : 46;
   int app_x = margin_left;
-  int app_y = title_h + 8;
+  int app_y = title_h + (full ? 6 : 8);
   int app_w = central.w - margin_left - margin_right;
   int app_h = central.h - app_y - margin_bottom;
   if (app_w < 80) {
@@ -529,7 +575,7 @@ bool LoomDesktop::make_label_texture(const std::string& label,
     return false;
   }
   pango_font_description_set_family(font, "Noto Sans CJK SC");
-  pango_font_description_set_size(font, 14 * PANGO_SCALE);
+  pango_font_description_set_size(font, font_size_ * PANGO_SCALE);
 
   cairo_surface_t* measure =
       cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
@@ -797,8 +843,18 @@ void LoomDesktop::init_spatial_panels() {
   spatial_enabled_ = successful > 0;
   spatial_start_time_ = std::chrono::steady_clock::now();
   apply_theme(theme_);
+  apply_color_overrides();
+  // The central workspace gets an animated border so its extent stays
+  // visible even while an embedded application covers most of the region.
+  if (spatial_panels_.size() > kCentralIndex &&
+      spatial_panels_[kCentralIndex].enabled) {
+    spatial_panels_[kCentralIndex].renderer->set_border_enabled(true);
+  }
   if (spatial_panels_.size() > kTimelineIndex &&
       spatial_panels_[kTimelineIndex].enabled) {
+    // The timeline is a flat information surface: hide the 3D floor, axes
+    // and node columns so text and markers stay readable.
+    spatial_panels_[kTimelineIndex].renderer->set_decorations_enabled(false);
     refresh_timeline_panel(true);
   }
   if (logger_) {
@@ -858,13 +914,11 @@ void LoomDesktop::update_timeline_hud() {
         default:
           break;
       }
-      const int64_t seconds = found->occurred_at_ms / 1000;
-      char line[96];
-      std::snprintf(line, sizeof(line), "%s · %s · %s · %02lld:%02lld:%02lld",
+      char line[128];
+      std::snprintf(line, sizeof(line), "%s · %s · %s · %s",
                     found->event_type.c_str(), found->source_id.c_str(),
-                    severity, static_cast<long long>((seconds / 3600) % 24),
-                    static_cast<long long>((seconds / 60) % 60),
-                    static_cast<long long>(seconds % 60));
+                    severity,
+                    format_clock_ms(found->occurred_at_ms, true).c_str());
       text = line;
     }
   }
@@ -872,9 +926,15 @@ void LoomDesktop::update_timeline_hud() {
     const int window_seconds = static_cast<int>(timeline_.window_ms / 1000);
     const char* mode = timeline_.replay ? "回放" : "实时";
     char line[96];
-    std::snprintf(line, sizeof(line), "时间轴 · %s · 窗口 %ds · 事件 %zu · 任务 %zu",
-                  mode, window_seconds, timeline_.events.size(), tasks_.size());
+    std::snprintf(line, sizeof(line),
+                  "时间轴 · %s · 窗口 %d 分钟", mode, window_seconds / 60);
     text = line;
+    if (!timeline_.events.empty()) {
+      const loom::platform::EventEnvelope& last = timeline_.events.back();
+      if (last.event_type.rfind("desktop.", 0) == 0) {
+        text += " · 最近 " + last.payload;
+      }
+    }
   }
   std::vector<uint8_t> rgba;
   int width = 0;
@@ -923,133 +983,412 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
   }
 
   timeline_.last_refresh = now;
-  if (events.empty() && tasks_.empty()) {
-    if (!timeline_.initialized) {
-      update_timeline_hud();
-    }
-    return;
-  }
 
   int64_t latest = events.empty() ? 0 : events.back().occurred_at_ms;
   for (const loom::task::Task& task : tasks_) {
     latest = std::max(latest, task.created_at_ms);
     latest = std::max(latest, task.updated_at_ms);
   }
-  if (latest <= 0) {
-    latest = std::chrono::duration_cast<std::chrono::milliseconds>(
-                 std::chrono::system_clock::now().time_since_epoch())
-                 .count();
-  }
+  const int64_t wall_now =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  // The live view follows wall-clock time so markers drift left as time
+  // passes; replay mode keeps the user's cursor instead.
+  const int64_t anchor = std::max(latest, wall_now);
   if (!timeline_.initialized) {
-    timeline_.center_ms = latest;
-    timeline_.replay_cursor_ms = static_cast<double>(latest);
+    timeline_.center_ms = anchor;
+    timeline_.replay_cursor_ms = static_cast<double>(anchor);
     timeline_.initialized = true;
   } else if (!timeline_.replay) {
-    timeline_.center_ms = latest;
+    timeline_.center_ms = anchor;
   }
 
+  // Five divisions: left three are the past, right two are the future.
+  // "Now" therefore sits at 3/5 of the window width.
+  const bool replaying = timeline_.replay;
   const int64_t view_left =
-      timeline_.center_ms - timeline_.window_ms / 2;
-  const double x_scale =
-      (2.0 * kTimelineFitWidth) / static_cast<double>(timeline_.window_ms);
-  const auto time_to_x = [view_left, x_scale](int64_t timestamp) {
-    return -kTimelineFitWidth +
-           static_cast<double>(timestamp - view_left) * x_scale;
+      replaying ? timeline_.center_ms - timeline_.window_ms / 2
+                : anchor - timeline_.window_ms * 3 / 5;
+  const auto time_to_norm = [view_left, this](int64_t timestamp) {
+    return static_cast<double>(timestamp - view_left) /
+           static_cast<double>(std::max<int64_t>(1, timeline_.window_ms));
+  };
+  const int64_t cursor =
+      replaying ? static_cast<int64_t>(timeline_.replay_cursor_ms) : anchor;
+
+  // Lanes: 0 system, 1 tasks, 2 applications, 3 configuration changes.
+  const auto lane_for_event = [](const std::string& type) {
+    if (type.find("task") != std::string::npos) {
+      return 1;
+    }
+    if (type.find("app") != std::string::npos ||
+        type.find("box") != std::string::npos) {
+      return 2;
+    }
+    if (type.find("layout") != std::string::npos ||
+        type.find("font") != std::string::npos ||
+        type.find("color") != std::string::npos ||
+        type.find("style") != std::string::npos ||
+        type.find("speed") != std::string::npos ||
+        type.find("central") != std::string::npos ||
+        type.find("dock") != std::string::npos ||
+        type.find("scan") != std::string::npos ||
+        type.find("reload") != std::string::npos) {
+      return 3;
+    }
+    return 0;
   };
 
-  const bool replaying = timeline_.replay;
-  const int64_t cursor =
-      replaying ? static_cast<int64_t>(timeline_.replay_cursor_ms) : latest;
-
-  panel.scene.clear();
-  std::string selected_rebuilt;
-  for (size_t index = 0; index < events.size(); ++index) {
-    const loom::platform::EventEnvelope& event = events[index];
-    const int severity = static_cast<int>(event.severity);
-    int color = 0;
-    if (severity >= 2) {
-      color = 2;
-    } else if (replaying) {
-      color = (event.occurred_at_ms <= cursor) ? 0 : 1;
-    } else {
-      color = (event.occurred_at_ms >= latest - kTimelineLiveCutoffMs) ? 1 : 0;
-    }
-    uint32_t source_hash = 0;
-    for (unsigned char character : event.source_id) {
-      source_hash = source_hash * 131u + character;
-    }
-    const double z = (static_cast<double>(source_hash % 3) - 1.0) * 0.9;
-    double height =
-        0.30 + severity * 0.22 + static_cast<double>(source_hash % 4) * 0.05;
-    if (height > 1.6) {
-      height = 1.6;
-    }
-    const double x = time_to_x(event.occurred_at_ms);
-    if (x < -kTimelineFitWidth - 0.5 || x > kTimelineFitWidth + 0.5) {
+  const int lane_count = 4;
+  timeline_.marks.clear();
+  for (const loom::platform::EventEnvelope& event : events) {
+    const double norm = time_to_norm(event.occurred_at_ms);
+    if (norm < 0.0 || norm > 1.0) {
       continue;
     }
-    panel.scene.add_node(make_spatial_node(
-        std::to_string(index), color, x, height / 2.0, z, 0.34, height, 0.34));
-    if (!replaying && index > 0 &&
-        events[index - 1].source_id == event.source_id) {
-      panel.scene.set_connection(static_cast<int>(index - 1),
-                                 static_cast<int>(index));
-    }
-    if (event.event_id == timeline_.selected_event_id) {
-      selected_rebuilt = std::to_string(index);
-    }
-  }
-  if (!selected_rebuilt.empty()) {
-    panel.scene.select_node_by_id(selected_rebuilt, true);
+    TimelineViewState::MarkState mark;
+    mark.x = norm;
+    mark.lane = lane_for_event(event.event_type);
+    const int severity = static_cast<int>(event.severity);
+    mark.color = severity >= 2 ? 2 : (severity == 1 ? 1 : 0);
+    mark.shape = 0;
+    timeline_.marks.push_back(mark);
   }
 
-  // Task lanes sit on the near rail (z=0.75): past/failed work is red,
-  // active work green, planned work blue.
+  struct Span {
+    double x0 = 0.0;
+    double x1 = 0.0;
+    int lane = 0;
+    int color = 0;
+    std::string label;
+    bool outline = false;
+  };
+  std::vector<Span> spans;
+
+  // Application runs become intervals on the application lane so the
+  // operator sees which program ran and for how long.
+  for (const AppRun& run : app_runs_) {
+    const double start = time_to_norm(run.start_ms);
+    const double end = time_to_norm(run.end_ms > 0 ? run.end_ms : wall_now);
+    if (end < 0.0 || start > 1.0) {
+      continue;
+    }
+    Span span;
+    span.x0 = std::max(0.0, start);
+    span.x1 = std::min(1.0, std::max(end, start + 0.01));
+    span.lane = 2;
+    span.color = 1;
+    span.label = run.label;
+    spans.push_back(span);
+  }
+
+  // Executed tasks follow their timestamp; planned work (ready/approved)
+  // becomes an outlined interval in the future divisions on the right.
+  int planned_slot = 0;
   const std::size_t task_count =
       std::min(tasks_.size(), static_cast<std::size_t>(24));
   for (std::size_t index = 0; index < task_count; ++index) {
     const loom::task::Task& task = tasks_[index];
-    const int64_t timestamp =
-        std::max(task.updated_at_ms, task.created_at_ms);
-    const double x = time_to_x(timestamp);
-    if (x < -kTimelineFitWidth - 0.5 || x > kTimelineFitWidth + 0.5) {
-      continue;
-    }
-    double height = 0.5;
-    int color = 0;
     switch (task.state) {
       case loom::task::TaskState::Running:
-        height = 0.95;
-        color = 1;
-        break;
-      case loom::task::TaskState::Ready:
-      case loom::task::TaskState::Approved:
-        height = 0.75;
-        color = 1;
-        break;
       case loom::task::TaskState::Completed:
-        height = 0.6;
-        color = 1;
-        break;
       case loom::task::TaskState::Failed:
-      case loom::task::TaskState::Cancelled:
-        height = 0.85;
-        color = 2;
+      case loom::task::TaskState::Cancelled: {
+        const double norm = time_to_norm(task.updated_at_ms);
+        if (norm >= 0.0 && norm <= 1.0) {
+          TimelineViewState::MarkState mark;
+          mark.x = norm;
+          mark.lane = 1;
+          mark.color = task.state == loom::task::TaskState::Running
+                           ? 1
+                           : (task.state == loom::task::TaskState::Completed
+                                  ? 0
+                                  : 2);
+          mark.shape = 1;
+          timeline_.marks.push_back(mark);
+        }
         break;
-      default:
-        height = 0.45;
-        color = 0;
+      }
+      default: {
+        Span span;
+        span.x0 = 0.62 + 0.06 * (planned_slot++ % 4);
+        span.x1 = std::min(1.0, span.x0 + 0.05);
+        span.lane = 1;
+        span.color = 0;
+        span.outline = true;
+        span.label = task.description;
+        if (span.label.size() > 12) {
+          span.label.resize(12);
+        }
+        spans.push_back(span);
         break;
+      }
     }
-    panel.scene.add_node(make_spatial_node("task" + std::to_string(index),
-                                           color, x, height / 2.0, 0.75, 0.4,
-                                           height, 0.3));
   }
 
-  const double marker_x = time_to_x(cursor);
-  if (marker_x >= -kTimelineFitWidth && marker_x <= kTimelineFitWidth) {
-    panel.scene.add_node(make_spatial_node("now", 2, marker_x, 1.05, 0.0, 0.06,
-                                           2.1, 0.06));
+  XWindowAttributes surface_attrs = {};
+  int surface_w = 0;
+  int surface_h = 0;
+  if (XGetWindowAttributes(display_.display(), panel.renderer->window(),
+                           &surface_attrs) != 0 &&
+      surface_attrs.width > 0 && surface_attrs.height > 0) {
+    surface_w = surface_attrs.width;
+    surface_h = surface_attrs.height;
+  } else {
+    surface_w = std::max(1, layout_[kTimelineIndex].w);
+    surface_h = std::max(1, layout_[kTimelineIndex].h);
+  }
+  if (surface_w > 0 && surface_h > 0) {
+    cairo_surface_t* surface = cairo_image_surface_create(
+        CAIRO_FORMAT_ARGB32, surface_w, surface_h);
+    cairo_t* cr = cairo_create(surface);
+    PangoLayout* layout = pango_cairo_create_layout(cr);
+    PangoFontDescription* desc = pango_font_description_new();
+    pango_font_description_set_family(desc, "Noto Sans CJK SC");
+    pango_font_description_set_size(desc, font_size_ * PANGO_SCALE);
+    pango_layout_set_font_description(layout, desc);
+
+    const double margin = 6.0;
+    const double label_col = 68.0;
+    const double top_h = 30.0;
+    const double bottom_h = 14.0;
+    const double x0 = margin + label_col;
+    const double x1 = surface_w - margin;
+    const double y0 = margin + top_h;
+    const double y1 = surface_h - margin - bottom_h;
+    const double lane_h = (y1 - y0) / lane_count;
+    auto lane_y = [y0, lane_h](int lane) {
+      return y0 + lane_h * (static_cast<double>(lane) + 0.5);
+    };
+    auto norm_to_px = [x0, x1](double norm) {
+      return x0 + (x1 - x0) * std::max(0.0, std::min(1.0, norm));
+    };
+    // align: 0 = left, 1 = right, 2 = center.
+    auto draw_text = [&](double x, double y, const std::string& text,
+                         double red, double green, double blue, double alpha,
+                         int align) {
+      pango_layout_set_text(layout, text.c_str(), -1);
+      int text_w = 0;
+      int text_h = 0;
+      pango_layout_get_pixel_size(layout, &text_w, &text_h);
+      double draw_x = x;
+      if (align == 1) {
+        draw_x = x - text_w;
+      } else if (align == 2) {
+        draw_x = x - text_w / 2;
+      }
+      cairo_set_source_rgba(cr, red, green, blue, alpha);
+      cairo_move_to(cr, draw_x, y - text_h / 2);
+      pango_cairo_show_layout(cr, layout);
+    };
+
+    const double now_norm = replaying ? time_to_norm(cursor) : 0.6;
+    const double now_px = norm_to_px(now_norm);
+
+    // Five divisions: left three are the past, right two the future.
+    cairo_set_source_rgba(cr, 0.55, 0.70, 0.95, 0.35);
+    cairo_set_line_width(cr, 1.0);
+    for (int index = 1; index < 5; ++index) {
+      const double x = x0 + (x1 - x0) * index / 5.0;
+      cairo_move_to(cr, x, y0);
+      cairo_line_to(cr, x, y1);
+    }
+    cairo_stroke(cr);
+
+    const char* lane_names[lane_count] = {"系统", "任务", "应用", "配置"};
+    const double lane_colors[lane_count][3] = {
+        {0.30, 0.85, 0.95}, {0.78, 0.50, 0.98}, {0.40, 0.90, 0.62},
+        {1.00, 0.72, 0.35}};
+    for (int lane = 0; lane < lane_count; ++lane) {
+      const double y = lane_y(lane);
+      cairo_set_source_rgba(cr, 0.55, 0.75, 0.98, 0.22);
+      cairo_set_line_width(cr, 1.0);
+      cairo_move_to(cr, margin, y);
+      cairo_line_to(cr, x1, y);
+      cairo_stroke(cr);
+      cairo_set_source_rgba(cr, lane_colors[lane][0], lane_colors[lane][1],
+                            lane_colors[lane][2], 0.95);
+      cairo_arc(cr, margin + 7.0, y, 3.0, 0.0, 2.0 * M_PI);
+      cairo_fill(cr);
+      draw_text(margin + 14.0, y, lane_names[lane], lane_colors[lane][0],
+                lane_colors[lane][1], lane_colors[lane][2], 0.95, 0);
+    }
+
+    draw_text((x0 + now_px) / 2.0, margin + 2.0, "过去 · 3/5", 0.75, 0.82,
+              0.95, 0.9, 2);
+    draw_text(now_px + 10.0, margin + 2.0, "未来 · 2/5", 0.85, 0.75, 1.0,
+              0.9, 0);
+
+    for (const Span& span : spans) {
+      const double sx0 = norm_to_px(span.x0);
+      const double sx1 = norm_to_px(span.x1);
+      const double y = lane_y(span.lane);
+      const double height = std::max(4.0, lane_h * 0.45);
+      cairo_set_source_rgba(cr, lane_colors[span.lane][0],
+                            lane_colors[span.lane][1],
+                            lane_colors[span.lane][2],
+                            span.outline ? 0.18 : 0.35);
+      cairo_rectangle(cr, sx0, y - height / 2.0, std::max(2.0, sx1 - sx0),
+                      height);
+      cairo_fill(cr);
+      cairo_set_source_rgba(cr, lane_colors[span.lane][0],
+                            lane_colors[span.lane][1],
+                            lane_colors[span.lane][2], 0.95);
+      cairo_set_line_width(cr, 1.0);
+      if (span.outline) {
+        const double dashes[2] = {3.0, 3.0};
+        cairo_set_dash(cr, dashes, 2, 0.0);
+      }
+      cairo_rectangle(cr, sx0, y - height / 2.0, std::max(2.0, sx1 - sx0),
+                      height);
+      cairo_stroke(cr);
+      cairo_set_dash(cr, nullptr, 0, 0.0);
+      if (sx1 - sx0 > 26.0 && !span.label.empty()) {
+        draw_text(sx0 + 3.0, y, span.label, 0.92, 0.96, 1.0, 0.95, 0);
+      }
+    }
+
+    const double severity_rgb[3][3] = {{0.35, 0.68, 1.00},
+                                        {1.00, 0.82, 0.30},
+                                        {1.00, 0.38, 0.42}};
+    for (std::size_t index = 0; index < timeline_.marks.size(); ++index) {
+      const TimelineViewState::MarkState& mark = timeline_.marks[index];
+      const double x = norm_to_px(mark.x);
+      // Small vertical stagger keeps dense event clusters readable.
+      const double y =
+          lane_y(mark.lane) + (static_cast<int>(index % 3) - 1) * 3.0;
+      const double size = 5.0;
+      const double* color =
+          severity_rgb[std::max(0, std::min(2, mark.color))];
+      const bool selected =
+          index < timeline_.events.size() &&
+          !timeline_.selected_event_id.empty() &&
+          timeline_.events[index].event_id == timeline_.selected_event_id;
+      cairo_set_source_rgba(cr, color[0], color[1], color[2], 0.95);
+      if (mark.lane == 0) {
+        cairo_arc(cr, x, y, size, 0.0, 2.0 * M_PI);
+        cairo_fill(cr);
+      } else if (mark.lane == 1) {
+        cairo_move_to(cr, x, y - size);
+        cairo_line_to(cr, x + size, y);
+        cairo_line_to(cr, x, y + size);
+        cairo_line_to(cr, x - size, y);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+      } else if (mark.lane == 2) {
+        cairo_rectangle(cr, x - size, y - size, size * 2.0, size * 2.0);
+        cairo_fill(cr);
+      } else {
+        cairo_move_to(cr, x, y - size);
+        cairo_line_to(cr, x + size, y + size);
+        cairo_line_to(cr, x - size, y + size);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+      }
+      if (selected) {
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.9);
+        cairo_set_line_width(cr, 1.5);
+        cairo_arc(cr, x, y, size + 3.0, 0.0, 2.0 * M_PI);
+        cairo_stroke(cr);
+      }
+    }
+
+    cairo_set_source_rgba(cr, 0.92, 0.97, 1.0, 0.9);
+    cairo_set_line_width(cr, 2.0);
+    cairo_move_to(cr, now_px, y0);
+    cairo_line_to(cr, now_px, y1);
+    cairo_stroke(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_move_to(cr, now_px - 5.0, margin + top_h - 2.0);
+    cairo_line_to(cr, now_px + 5.0, margin + top_h - 2.0);
+    cairo_line_to(cr, now_px, margin + top_h + 6.0);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+    const std::string time_text =
+        format_timeline_day(cursor, "full") + " " +
+        format_timeline_day(cursor, "week") + " " +
+        format_clock_ms(cursor, true);
+    draw_text(now_px, y1 + bottom_h - 2.0, time_text, 0.92, 0.97, 1.0, 0.95,
+              2);
+    const int64_t kDayMs = 24 * 60 * 60 * 1000;
+    for (int index = 0; index < 5; ++index) {
+      const int64_t seg_start =
+          view_left + timeline_.window_ms * index / 5;
+      const int64_t seg_end =
+          view_left + timeline_.window_ms * (index + 1) / 5;
+      // Divisions with content show a clock time; empty divisions fall back
+      // to day / week / month so the calendar scale stays readable.
+      bool has_content = false;
+      for (const loom::platform::EventEnvelope& event : events) {
+        if (event.occurred_at_ms >= seg_start &&
+            event.occurred_at_ms < seg_end) {
+          has_content = true;
+          break;
+        }
+      }
+      if (!has_content) {
+        for (const loom::task::Task& task : tasks_) {
+          if ((task.created_at_ms >= seg_start &&
+               task.created_at_ms < seg_end) ||
+              (task.updated_at_ms >= seg_start &&
+               task.updated_at_ms < seg_end)) {
+            has_content = true;
+            break;
+          }
+        }
+      }
+      if (!has_content) {
+        for (const Span& span : spans) {
+          const double sx0 = norm_to_px(span.x0);
+          const double sx1 = norm_to_px(span.x1);
+          const double seg_x0 = norm_to_px(
+              static_cast<double>(seg_start - view_left) /
+              static_cast<double>(timeline_.window_ms));
+          const double seg_x1 = norm_to_px(
+              static_cast<double>(seg_end - view_left) /
+              static_cast<double>(timeline_.window_ms));
+          if (sx1 >= seg_x0 && sx0 <= seg_x1) {
+            has_content = true;
+            break;
+          }
+        }
+      }
+      const int64_t tick_ms = seg_start + (seg_end - seg_start) / 2;
+      std::string tick_text;
+      if (has_content) {
+        tick_text = format_clock_ms(tick_ms, false);
+      } else if (timeline_.window_ms <= kDayMs) {
+        tick_text = format_timeline_day(tick_ms, "week");
+      } else if (timeline_.window_ms <= 31 * kDayMs) {
+        tick_text = format_timeline_day(tick_ms, "date");
+      } else {
+        tick_text = format_timeline_day(tick_ms, "month");
+      }
+      draw_text(x0 + (x1 - x0) * (index + 0.5) / 5.0, surface_h - 2.0,
+                tick_text, 0.6, 0.7, 0.85, 0.75, 2);
+    }
+
+    const std::string summary =
+        format_timeline_day(anchor, "full") + " " +
+        format_timeline_day(anchor, "week") + " · 事件 " +
+        std::to_string(events.size()) + " · 任务 " +
+        std::to_string(tasks_.size());
+    draw_text(x1, margin + 2.0, summary, 0.7, 0.8, 0.95, 0.85, 1);
+
+    const int stride = cairo_image_surface_get_stride(surface);
+    const uint8_t* source = cairo_image_surface_get_data(surface);
+    std::vector<uint8_t> rgba(static_cast<std::size_t>(surface_w) * surface_h * 4);
+    for (int row = 0; row < surface_h; ++row) {
+      std::memcpy(rgba.data() + static_cast<std::size_t>(row) * surface_w * 4,
+                  source + static_cast<std::size_t>(row) * stride,
+                  static_cast<std::size_t>(surface_w) * 4);
+    }
+    panel.renderer->set_timeline_surface(rgba.data(), surface_w, surface_h);
+    pango_font_description_free(desc);
+    g_object_unref(layout);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
   }
 
   timeline_.events = std::move(events);
@@ -1115,28 +1454,36 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
       timeline_.dragging) {
     timeline_.dragging = false;
     if (!timeline_.moved && have_attrs) {
-      const float ndc_x =
-          2.0f * (static_cast<float>(event.xbutton.x) + 0.5f) /
-              static_cast<float>(window_width) -
-          1.0f;
-      const float ndc_y =
-          1.0f -
-          2.0f * (static_cast<float>(event.xbutton.y) + 0.5f) /
-              static_cast<float>(std::max(1, attrs.height));
-      std::string picked;
-      panel.camera.update_view();
-      panel.camera.update_projection();
-      if (panel.renderer->pick_node_in(panel.camera, panel.scene, ndc_x, ndc_y,
-                                       picked) &&
-          !picked.empty() && picked != "now") {
-        const int index = std::atoi(picked.c_str());
-        if (index >= 0 && index < static_cast<int>(timeline_.events.size())) {
-          timeline_.selected_event_id = timeline_.events[index].event_id;
-          panel.scene.select_node_by_id(picked, true);
+      // Hit-test against the 2D marker geometry used by the surface.
+      const double hit_x0 = 6.0 + 68.0;
+      const double hit_x1 = std::max(1, attrs.width) - 6.0;
+      const double hit_y0 = 6.0 + 30.0;
+      const double hit_y1 = std::max(1, attrs.height) - 6.0 - 14.0;
+      const double hit_lane_h = (hit_y1 - hit_y0) / 4.0;
+      std::size_t best = timeline_.marks.size();
+      double best_distance = 12.0;
+      for (std::size_t index = 0; index < timeline_.marks.size(); ++index) {
+        const TimelineViewState::MarkState& mark = timeline_.marks[index];
+        const double mx =
+            hit_x0 + (hit_x1 - hit_x0) *
+                         std::max(0.0, std::min(1.0, mark.x));
+        const double stagger =
+            (static_cast<int>(index % 3) - 1) * 3.0;
+        const double my =
+            hit_y0 + hit_lane_h * (static_cast<double>(mark.lane) + 0.5);
+        const double hit_my = my + stagger;
+        const double distance =
+            std::hypot(event.xbutton.x - mx, event.xbutton.y - hit_my);
+        if (distance < best_distance) {
+          best_distance = distance;
+          best = index;
         }
+      }
+      if (best < timeline_.marks.size() &&
+          best < timeline_.events.size()) {
+        timeline_.selected_event_id = timeline_.events[best].event_id;
       } else {
         timeline_.selected_event_id.clear();
-        panel.scene.select_node_by_id(std::string(), false);
       }
       update_timeline_hud();
     }
@@ -1272,9 +1619,66 @@ void LoomDesktop::set_profile_path(const std::string& path) {
       if (!value.empty()) {
         workspace_root_ = resolved_path(value);
       }
+    } else if (key == "central_app") {
+      central_app_ = value;
+    } else if (key == "central_span") {
+      central_span_ = value == "full" ? "full" : "half";
+    } else if (key == "dock") {
+      if (value == "left") {
+        dock_host_ = kNavigationIndex;
+      } else if (value == "right") {
+        dock_host_ = kContextIndex;
+      } else {
+        dock_host_ = kCentralIndex;
+      }
+    } else if (key == "font") {
+      if (!value.empty()) {
+        font_size_ = std::min(40, std::max(8, std::atoi(value.c_str())));
+      }
+    } else if (key.rfind("color.", 0) == 0) {
+      const int role = color_role_index(key.substr(6));
+      float color[3] = {};
+      if (role >= 0 && parse_hex_color(value, color)) {
+        override_active_[role] = true;
+        for (int channel = 0; channel < 3; ++channel) {
+          override_colors_[role][channel] = color[channel];
+        }
+      }
+    } else if (key.rfind("box.", 0) == 0) {
+      const std::string box_key = key.substr(4);
+      const std::size_t dot = box_key.find_last_of('.');
+      if (dot != std::string::npos && dot > 0) {
+        const std::string name = box_key.substr(0, dot);
+        const std::string field = lowered(box_key.substr(dot + 1));
+        LaunchBox& box = ensure_box(name);
+        if (field == "command") {
+          box.command = value;
+        } else if (field == "arg") {
+          box.args.push_back(value);
+        } else if (field == "env") {
+          const std::size_t equals = value.find('=');
+          if (equals != std::string::npos) {
+            const std::string env_key = trimmed(value.substr(0, equals));
+            const std::string env_value = trimmed(value.substr(equals + 1));
+            bool replaced = false;
+            for (auto& env : box.envs) {
+              if (env.first == env_key) {
+                env.second = env_value;
+                replaced = true;
+                break;
+              }
+            }
+            if (!replaced) {
+              box.envs.emplace_back(env_key, env_value);
+            }
+          }
+        }
+      }
     }
   }
+  apply_font_size();
   apply_theme(theme_);
+  apply_color_overrides();
   set_camera_speed_scale(camera_speed_scale_);
 }
 
@@ -1297,6 +1701,76 @@ void LoomDesktop::apply_theme(int theme) {
       panel.renderer->set_theme(theme_);
     }
   }
+}
+
+LoomDesktop::LaunchBox* LoomDesktop::find_box(const std::string& name) {
+  for (LaunchBox& box : boxes_) {
+    if (box.name == name) {
+      return &box;
+    }
+  }
+  return nullptr;
+}
+
+LoomDesktop::LaunchBox& LoomDesktop::ensure_box(const std::string& name) {
+  if (LaunchBox* found = find_box(name)) {
+    return *found;
+  }
+  LaunchBox box;
+  box.name = name;
+  boxes_.push_back(std::move(box));
+  return boxes_.back();
+}
+
+void LoomDesktop::record_event(const std::string& type,
+                               const std::string& payload,
+                               loom::platform::Severity severity) {
+  if (event_store_ == nullptr) {
+    return;
+  }
+  const auto now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  loom::platform::EventEnvelope event;
+  event.event_id = "loom-desktop-" + std::to_string(now_ms) + "-" +
+                   std::to_string(++event_counter_);
+  event.event_type = type;
+  event.schema_version = 1;
+  event.occurred_at_ms = now_ms;
+  event.observed_at_ms = now_ms;
+  event.source_id = "loom-desktop";
+  event.payload = payload;
+  event.severity = severity;
+  if (event_store_->add_event(event)) {
+    refresh_timeline_panel(true);
+  }
+}
+
+void LoomDesktop::apply_color_overrides() {
+  for (auto& panel : spatial_panels_) {
+    if (panel.renderer == nullptr) {
+      continue;
+    }
+    panel.renderer->clear_color_overrides();
+    for (int role = 0; role < 5; ++role) {
+      if (!override_active_[role]) {
+        continue;
+      }
+      panel.renderer->set_color_override(role, override_colors_[role][0],
+                                         override_colors_[role][1],
+                                         override_colors_[role][2]);
+    }
+  }
+}
+
+void LoomDesktop::apply_font_size() {
+  font_size_ = std::min(40, std::max(8, font_size_));
+  refresh_navigation_panel();
+  refresh_context_panel();
+  refresh_central_panel();
+  refresh_timeline_panel(true);
+  update_header_hud();
 }
 
 void LoomDesktop::save_profile() {
@@ -1331,6 +1805,37 @@ void LoomDesktop::save_profile() {
   output << "theme=" << theme_name << "\n";
   output << "speed=" << speed_name << "\n";
   output << "scan_root=" << workspace_root_ << "\n";
+  output << "central_app=" << central_app_ << "\n";
+  output << "central_span=" << central_span_ << "\n";
+  const char* dock_name = dock_host_ == kNavigationIndex
+                              ? "left"
+                              : dock_host_ == kContextIndex ? "right" : "center";
+  output << "dock=" << dock_name << "\n";
+  output << "font=" << font_size_ << "\n";
+  const char* role_names[5] = {"bg", "grid", "node", "warn", "alert"};
+  for (int role = 0; role < 5; ++role) {
+    if (!override_active_[role]) {
+      continue;
+    }
+    const auto component = [&](int channel) {
+      return static_cast<int>(override_colors_[role][channel] * 255.0f + 0.5f);
+    };
+    char hex[8];
+    std::snprintf(hex, sizeof(hex), "#%02x%02x%02x", component(0),
+                  component(1), component(2));
+    output << "color." << role_names[role] << "=" << hex << "\n";
+  }
+
+  for (const LaunchBox& box : boxes_) {
+    output << "box." << box.name << ".command=" << box.command << "\n";
+    for (const auto& env : box.envs) {
+      output << "box." << box.name << ".env=" << env.first << "="
+             << env.second << "\n";
+    }
+    for (const std::string& arg : box.args) {
+      output << "box." << box.name << ".arg=" << arg << "\n";
+    }
+  }
 }
 
 void LoomDesktop::reload_content() {
@@ -1354,8 +1859,14 @@ void LoomDesktop::enter_command_mode() {
   if (command_mode_) {
     return;
   }
+  close_help();
   command_mode_ = true;
   command_buffer_.clear();
+  if (spatial_panels_.size() > kCentralIndex &&
+      spatial_panels_[kCentralIndex].enabled &&
+      spatial_panels_[kCentralIndex].renderer != nullptr) {
+    spatial_panels_[kCentralIndex].renderer->set_border_animated(false);
+  }
   const int result =
       XGrabKeyboard(display_.display(), DefaultRootWindow(display_.display()),
                     False, GrabModeAsync, GrabModeAsync, CurrentTime);
@@ -1379,6 +1890,9 @@ void LoomDesktop::leave_command_mode() {
   if (logger_) {
     logger_->info("command mode left");
   }
+  // Returning from the command interface must hand the keyboard back to the
+  // embedded application, otherwise typing would fall through to the root.
+  focus_embedded_application();
   update_header_hud();
 }
 
@@ -1386,10 +1900,106 @@ void LoomDesktop::update_command_hud() {
   update_header_hud();
 }
 
+namespace {
+
+std::string panel_base_name(const std::string& path);
+
+struct CommandDoc {
+  const char* usage;
+  const char* description;
+};
+
+std::vector<CommandDoc> command_docs() {
+  return {
+      {"help [命令]", "展开/查询命令面板"},
+      {"reload", "重载对象、任务与时间轴"},
+      {"style dark|neon|paper", "切换桌面主题"},
+      {"speed off|slow|normal|fast", "调整三维动画速度"},
+      {"scan [路径]", "重设工作区并重新扫描"},
+      {"status", "显示主题、速度与扫描根"},
+      {"objects [关键字]", "搜索并选中匹配对象"},
+      {"select <编号|next|prev|路径片段>", "选择导航对象"},
+      {"tasks", "显示任务统计"},
+      {"task <任务ID>", "显示任务详情"},
+      {"app <名称|close>", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭"},
+      {"close", "关闭当前嵌入应用（等价 app close，快捷键 F8）"},
+      {"apps", "列出可嵌入的内置应用"},
+      {"boxes", "列出启动盒"},
+      {"box <名称> create|env|cmd|arg|run|show|del", "建盒·设环境变量/启动命令/追加参数·按盒启动"},
+      {"layout <区域> <像素>", "调整各区域尺寸（header/navigation/central/context/timeline）"},
+      {"central full|half", "中央嵌入区占满或留半（留白放其他内容）"},
+      {"dock left|center|right", "把嵌入窗口停靠到左/中/右区域"},
+      {"font <8-40>", "设置界面字体大小"},
+      {"color <角色> <#rrggbb>", "设置颜色（bg/grid/node/warn/alert），color reset 恢复"},
+  };
+}
+
+std::string help_text(const std::string& topic) {
+  std::string needle = lowered(topic);
+  std::string text = "Loom DE 命令面板 · 输入命令后 Enter 执行\n";
+  bool found = needle.empty();
+  for (const CommandDoc& doc : command_docs()) {
+    const std::string usage = doc.usage;
+    const std::string verb = usage.substr(0, usage.find(' '));
+    if (!needle.empty() && verb != needle) {
+      continue;
+    }
+    found = true;
+    text += usage;
+    text += "  —  ";
+    text += doc.description;
+    text += '\n';
+  }
+  if (!found) {
+    text = "没有这个命令: " + topic + "\n输入 help 查看全部命令";
+  }
+  return text;
+}
+
+}  // namespace
+
+void LoomDesktop::open_help(const std::string& topic) {
+  saved_header_height_ =
+      layout_[kHeaderIndex].h > 0 ? layout_[kHeaderIndex].h : 30;
+  help_topic_ = topic;
+  layout_engine_.adjust_region(kEngineRegionNames[kHeaderIndex], 262);
+  sync_layout_children();
+  sync_embedded_applications();
+  help_open_ = true;
+  // Hold the keyboard while help is open so Esc/Enter and the DE shortcuts
+  // keep working even when an embedded application owns the input focus.
+  const int grab =
+      XGrabKeyboard(display_.display(), DefaultRootWindow(display_.display()),
+                    False, GrabModeAsync, GrabModeAsync, CurrentTime);
+  if (grab != GrabSuccess && logger_) {
+    logger_->warn("help keyboard grab failed: " + std::to_string(grab));
+  }
+  update_header_hud();
+  if (logger_) {
+    logger_->info("help opened" + (topic.empty() ? std::string()
+                                                 : " for " + topic));
+  }
+}
+
+void LoomDesktop::close_help() {
+  if (!help_open_) {
+    return;
+  }
+  layout_engine_.adjust_region(kEngineRegionNames[kHeaderIndex],
+                               saved_header_height_);
+  sync_layout_children();
+  sync_embedded_applications();
+  help_open_ = false;
+  XUngrabKeyboard(display_.display(), CurrentTime);
+  focus_embedded_application();
+  update_header_hud();
+}
+
 void LoomDesktop::exec_command(const std::string& line) {
   if (logger_) {
     logger_->info("command: " + line);
   }
+  close_help();
   std::istringstream input(line);
   std::string command;
   input >> command;
@@ -1404,11 +2014,13 @@ void LoomDesktop::exec_command(const std::string& line) {
     return;
   }
   if (command == "help") {
-    feedback("命令: reload · style dark|neon|paper · speed off|slow|normal|fast "
-             "· scan [路径] · status");
+    std::string topic;
+    std::getline(input, topic);
+    open_help(trimmed(topic));
   } else if (command == "reload") {
     rescan_workspace();
     reload_content();
+    record_event("desktop.reload", "workspace=" + workspace_root_);
     feedback("已重载对象、任务与时间轴");
   } else if (command == "style" || command == "theme") {
     std::string value;
@@ -1426,6 +2038,7 @@ void LoomDesktop::exec_command(const std::string& line) {
     }
     save_profile();
     feedback("样式已应用: " + value);
+    record_event("desktop.style", "style=" + value);
   } else if (command == "speed") {
     std::string value;
     input >> value;
@@ -1444,6 +2057,7 @@ void LoomDesktop::exec_command(const std::string& line) {
     }
     save_profile();
     feedback("动画速度已设置: " + value);
+    record_event("desktop.speed", "speed=" + value);
   } else if (command == "scan") {
     std::string value;
     std::getline(input, value);
@@ -1464,14 +2078,452 @@ void LoomDesktop::exec_command(const std::string& line) {
     rescan_workspace();
     reload_content();
     feedback("工作区已扫描: " + workspace_root_);
+    record_event("desktop.scan", "root=" + workspace_root_);
   } else if (command == "status") {
     const char* theme_name =
         theme_ == 1 ? "neon" : theme_ == 2 ? "paper" : "dark";
-    char message[160];
-    std::snprintf(message, sizeof(message),
-                  "状态 · %s · 速度 x%.2f · 扫描 %s", theme_name,
-                  camera_speed_scale_, workspace_root_.c_str());
-    feedback(message);
+    feedback("状态 · " + std::string(theme_name) + " · 速度 x" +
+             std::to_string(camera_speed_scale_) + " · 扫描 " +
+             workspace_root_);
+  } else if (command == "objects" || command == "search") {
+    std::string query;
+    std::getline(input, query);
+    query = trimmed(query);
+    if (object_store_ == nullptr) {
+      feedback("对象存储不可用");
+      return;
+    }
+    objects_ = object_store_->load_all();
+    if (query.empty()) {
+      selected_object_ = objects_.empty() ? -1 : 0;
+      refresh_navigation_panel();
+      refresh_context_panel();
+      refresh_central_panel();
+      feedback("对象总数: " + std::to_string(objects_.size()));
+      return;
+    }
+    std::vector<std::string> matches = object_store_->search(query);
+    int found = -1;
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (std::find(matches.begin(), matches.end(),
+                    objects_[index].object_id) != matches.end()) {
+        found = static_cast<int>(index);
+        break;
+      }
+    }
+    if (found < 0) {
+      feedback("未找到对象: " + query);
+      return;
+    }
+    selected_object_ = found;
+    refresh_navigation_panel();
+    refresh_context_panel();
+    refresh_central_panel();
+    feedback("选中对象: " + panel_base_name(objects_[found].path));
+  } else if (command == "select") {
+    std::string value;
+    std::getline(input, value);
+    value = trimmed(value);
+    if (objects_.empty()) {
+      feedback("没有可选择的对象");
+      return;
+    }
+    if (value.empty() || value == "next") {
+      selected_object_ = (selected_object_ + 1) %
+                          static_cast<int>(objects_.size());
+    } else if (value == "prev") {
+      selected_object_ = (selected_object_ - 1 +
+                          static_cast<int>(objects_.size())) %
+                          static_cast<int>(objects_.size());
+    } else {
+      bool numeric = !value.empty() &&
+                     std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                       return std::isdigit(c) != 0;
+                     });
+      int found = -1;
+      if (numeric) {
+        const int index = std::atoi(value.c_str());
+        if (index >= 0 && index < static_cast<int>(objects_.size())) {
+          found = index;
+        }
+      } else {
+        for (std::size_t index = 0; index < objects_.size(); ++index) {
+          if (objects_[index].path.find(value) != std::string::npos ||
+              objects_[index].source.find(value) != std::string::npos) {
+            found = static_cast<int>(index);
+            break;
+          }
+        }
+      }
+      if (found < 0) {
+        feedback("对象不存在: " + value);
+        return;
+      }
+      selected_object_ = found;
+    }
+    refresh_navigation_panel();
+    refresh_context_panel();
+    refresh_central_panel();
+    feedback("已选择: " + panel_base_name(objects_[selected_object_].path));
+  } else if (command == "tasks") {
+    tasks_ = task_store_ != nullptr ? task_store_->load_all()
+                                   : std::vector<loom::task::Task>{};
+    int running = 0;
+    int completed = 0;
+    int failed = 0;
+    for (const loom::task::Task& task : tasks_) {
+      switch (task.state) {
+        case loom::task::TaskState::Running:
+        case loom::task::TaskState::Queued:
+          ++running;
+          break;
+        case loom::task::TaskState::Completed:
+          ++completed;
+          break;
+        case loom::task::TaskState::Failed:
+        case loom::task::TaskState::Cancelled:
+          ++failed;
+          break;
+        default:
+          break;
+      }
+    }
+    feedback("任务 " + std::to_string(tasks_.size()) + " · 进行中 " +
+             std::to_string(running) + " · 完成 " +
+             std::to_string(completed) + " · 失败 " + std::to_string(failed));
+    refresh_timeline_panel(true);
+  } else if (command == "task") {
+    std::string value;
+    std::getline(input, value);
+    value = trimmed(value);
+    if (task_store_ == nullptr) {
+      feedback("任务存储不可用");
+      return;
+    }
+    tasks_ = task_store_->load_all();
+    const loom::task::Task* found = nullptr;
+    for (const loom::task::Task& task : tasks_) {
+      if (task.task_id == value || task.identity == value) {
+        found = &task;
+        break;
+      }
+    }
+    if (found == nullptr) {
+      feedback("任务不存在: " + value);
+      return;
+    }
+    feedback(found->task_id + " · " + loom::task::to_string(found->state) +
+             " · " + found->description);
+  } else if (command == "close" || command == "quit") {
+    close_embedded_applications();
+    save_profile();
+    record_event("desktop.app", "close");
+    feedback("已关闭中央嵌入应用");
+    return;
+  } else if (command == "app") {
+    std::string label;
+    std::getline(input, label);
+    label = trimmed(lowered(label));
+    if (label.empty()) {
+      feedback("用法: app <名称> | app close");
+      return;
+    }
+    if (label == "close" || label == "none") {
+      close_embedded_applications();
+      save_profile();
+      record_event("desktop.app", "close");
+      feedback("已关闭中央嵌入应用");
+      return;
+    }
+    embed_application(label);
+    central_app_ = label;
+    save_profile();
+    feedback("已请求嵌入应用: " + label);
+  } else if (command == "apps") {
+    feedback("内置应用: xterm · vim · nano · htop · top · bash · emacs · gimp · firefox");
+  } else if (command == "boxes") {
+    if (boxes_.empty()) {
+      feedback("没有启动盒");
+    } else {
+      std::string names;
+      for (const LaunchBox& box : boxes_) {
+        if (!names.empty()) {
+          names += " · ";
+        }
+        names += box.name;
+      }
+      feedback("启动盒: " + names);
+    }
+  } else if (command == "box") {
+    std::string name;
+    input >> name;
+    name = trimmed(lowered(name));
+    std::string action;
+    input >> action;
+    action = lowered(trimmed(action));
+    std::string rest;
+    std::getline(input, rest);
+    rest = trimmed(rest);
+    if (name.empty() || action.empty()) {
+      feedback("用法: box <名称> create|env|cmd|run|show|del");
+      return;
+    }
+    if (action == "create") {
+      ensure_box(name);
+      save_profile();
+      record_event("desktop.box", "create " + name);
+      feedback("启动盒已创建: " + name);
+    } else if (action == "env") {
+      LaunchBox& box = ensure_box(name);
+      std::istringstream pairs(rest);
+      std::string pair;
+      int updated = 0;
+      while (pairs >> pair) {
+        const std::size_t equals = pair.find('=');
+        std::string key_env;
+        std::string value_env;
+        if (equals != std::string::npos) {
+          key_env = trimmed(pair.substr(0, equals));
+          value_env = trimmed(pair.substr(equals + 1));
+        } else {
+          std::string separate_value;
+          if (!(pairs >> separate_value)) {
+            continue;
+          }
+          key_env = pair;
+          value_env = separate_value;
+        }
+        bool replaced = false;
+        for (auto& env : box.envs) {
+          if (env.first == key_env) {
+            env.second = value_env;
+            replaced = true;
+            break;
+          }
+        }
+        if (!replaced) {
+          box.envs.emplace_back(key_env, value_env);
+        }
+        ++updated;
+      }
+      if (updated == 0) {
+        feedback("用法: box <名称> env KEY=VALUE [KEY2=VALUE2]");
+        return;
+      }
+      save_profile();
+      record_event("desktop.box", "env " + name + " " + rest);
+      feedback("环境变量已设置: " + name + " (" + std::to_string(updated) +
+               ")");
+    } else if (action == "cmd") {
+      std::istringstream tokens(rest);
+      std::string program;
+      tokens >> program;
+      if (program.empty()) {
+        feedback("用法: box <名称> cmd <程序> [参数...]");
+        return;
+      }
+      LaunchBox& box = ensure_box(name);
+      box.command = program;
+      box.args.clear();
+      std::string argument;
+      while (tokens >> argument) {
+        box.args.push_back(argument);
+      }
+      save_profile();
+      record_event("desktop.box", "cmd " + name + " " + rest);
+      feedback("启动命令已设置: " + name + " -> " + rest);
+    } else if (action == "arg") {
+      if (rest.empty()) {
+        feedback("用法: box <名称> arg <参数...>");
+        return;
+      }
+      LaunchBox& box = ensure_box(name);
+      std::istringstream tokens(rest);
+      std::string argument;
+      int appended = 0;
+      while (tokens >> argument) {
+        box.args.push_back(argument);
+        ++appended;
+      }
+      save_profile();
+      record_event("desktop.box", "arg " + name + " " + rest);
+      feedback("启动参数已追加: " + name + " (" + std::to_string(appended) +
+               ")");
+    } else if (action == "show") {
+      const LaunchBox* box = find_box(name);
+      if (box == nullptr) {
+        feedback("启动盒不存在: " + name);
+        return;
+      }
+      std::string args;
+      for (const std::string& argument : box->args) {
+        args += argument;
+        args += ' ';
+      }
+      std::string envs;
+      for (const auto& env : box->envs) {
+        envs += env.first;
+        envs += '=';
+        envs += env.second;
+        envs += ' ';
+      }
+      feedback("盒子 " + box->name + " · 命令=" + box->command + " · 参数=" +
+               args + " · 环境=" + envs);
+    } else if (action == "run") {
+      if (find_box(name) == nullptr) {
+        feedback("启动盒不存在: " + name);
+        return;
+      }
+      embed_application(name);
+      record_event("desktop.box", "run " + name);
+      feedback("已按启动盒启动: " + name);
+    } else if (action == "del") {
+      bool removed = false;
+      for (std::size_t index = 0; index < boxes_.size(); ++index) {
+        if (boxes_[index].name == name) {
+          boxes_.erase(boxes_.begin() +
+                       static_cast<std::vector<LaunchBox>::difference_type>(
+                           index));
+          removed = true;
+          break;
+        }
+      }
+      if (!removed) {
+        feedback("启动盒不存在: " + name);
+        return;
+      }
+      save_profile();
+      record_event("desktop.box", "del " + name);
+      feedback("启动盒已删除: " + name);
+    } else {
+      feedback("盒子操作: create · env · cmd · run · show · del");
+    }
+  } else if (command == "layout") {
+    std::string region;
+    input >> region;
+    region = lowered(trimmed(region));
+    std::string value;
+    input >> value;
+    value = trimmed(value);
+    if (region.empty()) {
+      feedback("用法: layout <header|navigation|central|context|timeline> <像素>");
+      return;
+    }
+    if (value.empty()) {
+      std::string sizes;
+      for (int index = 0; index < 5; ++index) {
+        sizes += kLayoutNames[index];
+        sizes += '=';
+        sizes += std::to_string(layout_[index].w);
+        sizes += 'x';
+        sizes += std::to_string(layout_[index].h);
+        if (index != 4) {
+          sizes += " · ";
+        }
+      }
+      feedback("布局 · " + sizes);
+      return;
+    }
+    const int size = std::atoi(value.c_str());
+    if (size < 24 || size > 2000 ||
+        !adjust_layout_region(region, size)) {
+      feedback("布局无效: " + region + " " + value);
+      return;
+    }
+    record_event("desktop.layout", region + "=" + value);
+    feedback("布局已调整: " + region + "=" + value);
+  } else if (command == "central") {
+    std::string mode;
+    input >> mode;
+    mode = lowered(trimmed(mode));
+    if (mode != "full" && mode != "half") {
+      feedback("用法: central full|half（中央区占满或留半）");
+      return;
+    }
+    central_span_ = mode;
+    save_profile();
+    sync_layout_children();
+    sync_embedded_applications();
+    refresh_central_panel();
+    record_event("desktop.central", "span=" + mode);
+    feedback(mode == "full" ? "中央区域已设为占满" : "中央区域已设为一半");
+  } else if (command == "dock") {
+    std::string where;
+    input >> where;
+    where = lowered(trimmed(where));
+    int host = -1;
+    if (where == "left") {
+      host = kNavigationIndex;
+    } else if (where == "right") {
+      host = kContextIndex;
+    } else if (where == "center" || where == "middle") {
+      host = kCentralIndex;
+    }
+    if (host < 0) {
+      feedback("用法: dock left|center|right（嵌入窗口位置）");
+      return;
+    }
+    dock_host_ = host;
+    save_profile();
+    sync_layout_children();
+    sync_embedded_applications();
+    refresh_navigation_panel();
+    refresh_context_panel();
+    refresh_central_panel();
+    record_event("desktop.dock", "dock=" + where);
+    feedback("嵌入窗口已停靠: " + where);
+  } else if (command == "font") {
+    std::string value;
+    input >> value;
+    if (value.empty()) {
+      feedback("用法: font <8-40>，当前 " + std::to_string(font_size_));
+      return;
+    }
+    const int size = std::atoi(value.c_str());
+    if (size < 8 || size > 40) {
+      feedback("字号超出范围: " + value);
+      return;
+    }
+    font_size_ = size;
+    apply_font_size();
+    save_profile();
+    record_event("desktop.font", "font=" + std::to_string(size));
+    feedback("字体大小已设置: " + std::to_string(size));
+  } else if (command == "color") {
+    std::string role;
+    input >> role;
+    role = lowered(trimmed(role));
+    std::string value;
+    std::getline(input, value);
+    value = trimmed(value);
+    if (role == "reset" || role.empty()) {
+      for (int index = 0; index < 5; ++index) {
+        override_active_[index] = false;
+      }
+      apply_color_overrides();
+      save_profile();
+      record_event("desktop.color", "reset");
+      feedback("颜色已恢复主题默认");
+      return;
+    }
+    const int index = color_role_index(role);
+    if (index < 0) {
+      feedback("颜色角色: bg grid node warn alert（或 reset）");
+      return;
+    }
+    float color[3] = {};
+    if (!parse_hex_color(value, color)) {
+      feedback("颜色格式: #rrggbb，如 #3355aa");
+      return;
+    }
+    override_active_[index] = true;
+    for (int channel = 0; channel < 3; ++channel) {
+      override_colors_[index][channel] = color[channel];
+    }
+    apply_color_overrides();
+    save_profile();
+    record_event("desktop.color", role + "=" + value);
+    feedback("颜色已设置: " + role + "=" + value);
   } else {
     feedback("未知命令: " + command);
   }
@@ -1482,6 +2534,50 @@ namespace {
 std::string panel_base_name(const std::string& path) {
   const size_t slash = path.find_last_of('/');
   return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+int color_role_index(const std::string& role) {
+  if (role == "bg" || role == "background") {
+    return 0;
+  }
+  if (role == "grid") {
+    return 1;
+  }
+  if (role == "node" || role == "info") {
+    return 2;
+  }
+  if (role == "warn" || role == "warning") {
+    return 3;
+  }
+  if (role == "alert" || role == "error") {
+    return 4;
+  }
+  return -1;
+}
+
+bool parse_hex_color(const std::string& text, float out[3]) {
+  std::string hex = trimmed(text);
+  if (hex.size() == 7 && hex[0] == '#') {
+    hex = hex.substr(1);
+  }
+  if (hex.size() != 6) {
+    return false;
+  }
+  for (char character : hex) {
+    if (std::isxdigit(static_cast<unsigned char>(character)) == 0) {
+      return false;
+    }
+  }
+  unsigned int red = 0;
+  unsigned int green = 0;
+  unsigned int blue = 0;
+  if (std::sscanf(hex.c_str(), "%2x%2x%2x", &red, &green, &blue) != 3) {
+    return false;
+  }
+  out[0] = static_cast<float>(red) / 255.0f;
+  out[1] = static_cast<float>(green) / 255.0f;
+  out[2] = static_cast<float>(blue) / 255.0f;
+  return true;
 }
 
 std::string clock_text() {
@@ -1509,12 +2605,13 @@ void LoomDesktop::install_shortcut_grabs() {
   };
   std::vector<loom::interaction::ShortcutEntry> entries = {
       {"F1", make("help")}, {"F2", make("next_object")},
-      {"F3", make("toggle_replay")}, {"F4", make("refresh")}};
+      {"F3", make("toggle_replay")}, {"F4", make("refresh")},
+      {"F8", make("close_app")}};
   shortcuts_->add_profile("desktop", entries);
 
   Display* dpy = display_.display();
   Window root = DefaultRootWindow(dpy);
-  const KeySym syms[] = {XK_F1, XK_F2, XK_F3, XK_F4};
+  const KeySym syms[] = {XK_F1, XK_F2, XK_F3, XK_F4, XK_F8};
   for (KeySym sym : syms) {
     const KeyCode code = XKeysymToKeycode(dpy, sym);
     if (code != 0) {
@@ -1684,7 +2781,10 @@ void LoomDesktop::refresh_central_panel() {
           ? panel_base_name(objects_[selected_object_].path)
           : std::string();
   char text[80];
-  std::snprintf(text, sizeof(text), "应用工作区 · xterm · %s", selected.c_str());
+  const std::string app_name =
+      central_app_.empty() ? std::string("无嵌入") : central_app_;
+  std::snprintf(text, sizeof(text), "应用工作区 · %s · %s", app_name.c_str(),
+                selected.c_str());
   std::vector<uint8_t> rgba;
   int width = 0;
   int height = 0;
@@ -1702,14 +2802,17 @@ void LoomDesktop::update_header_hud() {
     return;
   }
   std::string text;
-  if (command_mode_) {
+  if (help_open_) {
+    text = help_text(help_topic_);
+  } else if (command_mode_) {
     text = "> " + command_buffer_ + "_";
   } else if (std::chrono::steady_clock::now() < header_message_until_ &&
              !header_message_.empty()) {
     text = header_message_;
   } else {
-    char line[80];
-    std::snprintf(line, sizeof(line), "状态 · %s · 对象 %zu · 任务 %zu",
+    char line[128];
+    std::snprintf(line, sizeof(line),
+                  "状态 · %s · 对象 %zu · 任务 %zu · F1 命令",
                   clock_text().c_str(), objects_.size(), tasks_.size());
     text = line;
   }
@@ -1753,6 +2856,15 @@ void LoomDesktop::handle_desktop_key(XEvent& event) {
     update_command_hud();
     return;
   }
+  if (help_open_) {
+    const KeySym help_keysym =
+        XLookupKeysym(const_cast<XKeyEvent*>(&event.xkey), 0);
+    if (help_keysym == XK_Escape || help_keysym == XK_Return ||
+        help_keysym == XK_KP_Enter) {
+      close_help();
+      return;
+    }
+  }
   const char* name =
       XKeysymToString(XLookupKeysym(const_cast<XKeyEvent*>(&event.xkey), 0));
   if (name == nullptr) {
@@ -1791,6 +2903,14 @@ void LoomDesktop::handle_desktop_key(XEvent& event) {
     refresh_timeline_panel(true);
   } else if (operation->type == "refresh") {
     rescan_workspace();
+  } else if (operation->type == "close_app") {
+    close_embedded_applications();
+    save_profile();
+    record_event("desktop.app", "close");
+    header_message_ = "已关闭中央嵌入应用";
+    header_message_until_ = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(6);
+    update_header_hud();
   }
 }
 
@@ -1829,6 +2949,8 @@ void LoomDesktop::sync_spatial_panels() {
     panel.renderer->resize(width, height);
   }
   XSync(dpy, False);
+  // The timeline surface is resolution-dependent; rebuild it after resizes.
+  refresh_timeline_panel(true);
 }
 
 void LoomDesktop::destroy_spatial_panels() {
@@ -1903,7 +3025,8 @@ int LoomDesktop::render_spatial_panels() {
 
 void LoomDesktop::sync_embedded_applications() {
   Display* dpy = display_.display();
-  if (layout_[kCentralIndex].window == None) {
+  if (dock_host_ < 0 || dock_host_ >= 5 ||
+      layout_[dock_host_].window == None) {
     return;
   }
   // LayoutEngine::find may return nullptr when the engine has no rectangle
@@ -1911,7 +3034,7 @@ void LoomDesktop::sync_embedded_applications() {
   // dereference (P0-D refactor must not dereference a possibly-null find
   // result) before using the central region geometry.
   const graphics::RegionRect* rect =
-      layout_engine_.find(kEngineRegionNames[kCentralIndex]);
+      layout_engine_.find(kEngineRegionNames[dock_host_]);
   if (rect == nullptr) {
     return;
   }
@@ -1923,7 +3046,7 @@ void LoomDesktop::sync_embedded_applications() {
   // The central region geometry changed: resize the central host container
   // to the new rect (X11 resource safety: only configure, never destroy) and
   // keep any embedded target window sized to the host.
-  LayoutContainer& central = layout_[kCentralIndex];
+  LayoutContainer& central = layout_[dock_host_];
   const bool central_geometry_changed =
       central.w != rect_ref.w || central.h != rect_ref.h ||
       central.x != rect_ref.x || central.y != rect_ref.y;
@@ -1964,11 +3087,19 @@ void LoomDesktop::sync_embedded_applications() {
       unsigned int child_n = 0;
       XQueryTree(display_.display(), target, &child_root, &child_parent,
                  &children, &child_n);
-      bool still_child = child_parent == central.window;
+      bool in_any_host = false;
+      for (int host_index : {kNavigationIndex, kCentralIndex, kContextIndex}) {
+        if (host_index >= 0 && host_index < 5 &&
+            layout_[host_index].window != None &&
+            child_parent == layout_[host_index].window) {
+          in_any_host = true;
+          break;
+        }
+      }
       if (children != nullptr) {
         XFree(children);
       }
-      if (!still_child) {
+      if (!in_any_host) {
         // Application exited abnormally or its window was replaced: detach the
         // target back to the root so no stale child / owned id remains under
         // the central container (P0-C requirement 10).
@@ -1982,6 +3113,30 @@ void LoomDesktop::sync_embedded_applications() {
         } else {
           embedded_targets_.erase(embedded_targets_.begin() + idx,
                                   embedded_targets_.begin() + idx + 1);
+        }
+        for (std::size_t pid_index = 0;
+             pid_index < embedded_pids_.size();) {
+          if (embedded_pids_[pid_index].first == target) {
+            embedded_pids_.erase(embedded_pids_.begin() + pid_index);
+          } else {
+            ++pid_index;
+          }
+        }
+        if (embedded_targets_.empty() && !central_app_.empty()) {
+          // The embedded application closed itself; forget it so the next
+          // session does not try to restore a dead program.
+          central_app_.clear();
+          for (AppRun& run : app_runs_) {
+            if (run.end_ms == 0) {
+              run.end_ms =
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+            }
+          }
+          record_event("desktop.app", "exit");
+          save_profile();
+          refresh_central_panel();
         }
         continue;
       }
@@ -2066,6 +3221,101 @@ void LoomDesktop::embed_xterm(bool force) {
   embed_application("xterm");
 }
 
+void LoomDesktop::embed_central_application() {
+  if (central_app_.empty()) {
+    return;
+  }
+  embed_application(central_app_);
+}
+
+void LoomDesktop::close_embedded_applications() {
+  Display* dpy = display_.display();
+  std::vector<pid_t> signalled;
+  for (const auto& entry : embedded_pids_) {
+    const uint64_t target = entry.first;
+    const pid_t pid = entry.second;
+    if (pid > 0 && ::kill(pid, 0) == 0) {
+      ::kill(pid, SIGTERM);
+      signalled.push_back(pid);
+    }
+    // Hide the window immediately; its DestroyNotify removes it from the
+    // container once the process is gone.
+    if (target != None) {
+      XUnmapWindow(dpy, target);
+    }
+  }
+  if (!signalled.empty()) {
+    // Brief grace period, then force anything that ignored SIGTERM (for
+    // example a vim session with unsaved changes).
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    for (pid_t pid : signalled) {
+      if (::kill(pid, 0) == 0) {
+        ::kill(pid, SIGKILL);
+      }
+    }
+  }
+  if (!app_runs_.empty()) {
+    const int64_t end_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    bool closed_run = false;
+    for (AppRun& run : app_runs_) {
+      if (run.end_ms == 0) {
+        run.end_ms = end_ms;
+        closed_run = true;
+      }
+    }
+    if (closed_run) {
+      record_event("desktop.app", "exit");
+    }
+  }
+  embedded_targets_.clear();
+  embedded_pids_.clear();
+  central_app_.clear();
+}
+
+void LoomDesktop::focus_embedded_application() {
+  if (!embedded_targets_.empty()) {
+    XSetInputFocus(display_.display(), embedded_targets_.back(),
+                   RevertToParent, CurrentTime);
+    XSync(display_.display(), False);
+  }
+}
+
+namespace {
+
+struct AppLaunchSpec {
+  const char* label;
+  const char* program;
+  const char* arg1;
+  const char* arg2;
+};
+
+const AppLaunchSpec* find_app_launch(const std::string& label) {
+  static const AppLaunchSpec kApps[] = {
+      {"xterm", "xterm", nullptr, nullptr},
+      {"terminal", "xterm", nullptr, nullptr},
+      {"vim", "xterm", "-e", "vim"},
+      {"nano", "xterm", "-e", "nano"},
+      {"htop", "xterm", "-e", "htop"},
+      {"top", "xterm", "-e", "top"},
+      {"bash", "xterm", "-e", "bash"},
+      {"sh", "xterm", "-e", "sh"},
+      {"emacs", "emacs", nullptr, nullptr},
+      {"gimp", "gimp", nullptr, nullptr},
+      {"firefox", "firefox", nullptr, nullptr},
+  };
+  for (const AppLaunchSpec& app : kApps) {
+    if (label == app.label) {
+      return &app;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
 // Launches an application by label (e.g. "xterm", "emacs", ...) and
 // reparents its window into the central application host container. The
 // launch command comes from the label itself (the application is started
@@ -2079,7 +3329,46 @@ void LoomDesktop::embed_application(const std::string& label) {
 
   pid_t pid = fork();
   if (pid == 0) {
-    execlp(label.c_str(), label.c_str(), nullptr);
+    std::string program = label;
+    std::vector<std::string> extra_args;
+    std::vector<std::pair<std::string, std::string>> envs;
+    const LaunchBox* box = find_box(label);
+    if (box != nullptr) {
+      envs = box->envs;
+      extra_args = box->args;
+      if (!box->command.empty()) {
+        program = box->command;
+      }
+    }
+    if (program == label) {
+      const AppLaunchSpec* spec = find_app_launch(label);
+      if (spec != nullptr) {
+        program = spec->program;
+        if (spec->arg1 != nullptr) {
+          extra_args.push_back(spec->arg1);
+        }
+        if (spec->arg2 != nullptr) {
+          extra_args.push_back(spec->arg2);
+        }
+      }
+      if (label == "vim") {
+        // Loom embeds vim as the primary editor: make `:q` leave directly
+        // (the operator asked for :q to exit), while F8/close remains the
+        // generic force path for any other application.
+        extra_args.emplace_back("-c");
+        extra_args.emplace_back("cnoreabbrev q q!");
+      }
+    }
+    for (const auto& env : envs) {
+      setenv(env.first.c_str(), env.second.c_str(), 1);
+    }
+    std::vector<char*> argv;
+    argv.push_back(const_cast<char*>(program.c_str()));
+    for (std::string& arg : extra_args) {
+      argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+    execvp(argv[0], argv.data());
     _exit(127);
   }
   if (logger_) {
@@ -2165,7 +3454,7 @@ void LoomDesktop::embed_application(const std::string& label) {
   int app_w = 0;
   int app_h = 0;
   application_rect(app_x, app_y, app_w, app_h);
-  bool ok = reparent.attach(layout_[kCentralIndex].window, target, app_x,
+  bool ok = reparent.attach(layout_[dock_host_].window, target, app_x,
                             app_y, static_cast<unsigned int>(app_w),
                             static_cast<unsigned int>(app_h));
   if (!ok) {
@@ -2233,7 +3522,16 @@ void LoomDesktop::embed_application(const std::string& label) {
   // Track the embedded target window so central geometry changes re-parent
   // / resize it safely (P1.2/P1.3).
   set_embedded_target(static_cast<uint64_t>(target));
+  embedded_pids_.emplace_back(static_cast<uint64_t>(target), pid);
   sync_embedded_applications();
+  {
+    const int64_t start_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    app_runs_.push_back({label, start_ms, 0});
+  }
+  record_event("desktop.app", "app=" + label);
   if (logger_) {
     char line[160];
     std::snprintf(line, sizeof(line),
@@ -2432,6 +3730,13 @@ bool LoomDesktop::handle_main_window_event(XEvent& event) {
   return false;
 }
 
+namespace {
+// Silences BadWindow errors while probing whether an embedded client is
+// still alive (XGetWindowAttributes on a destroyed window would otherwise
+// print to stderr through the default error handler).
+int silent_x_error_handler(Display*, XErrorEvent*) { return 0; }
+}  // namespace
+
 bool LoomDesktop::pump_until_close(int timeout_ms) {
   Display* dpy = display_.display();
   // Throttled frame-render log timestamp (steady clock); first render
@@ -2439,8 +3744,62 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
   static std::chrono::steady_clock::time_point last_frame_log_time{};
   const auto begin = std::chrono::steady_clock::now();
   auto last_render = begin;
+  static std::chrono::steady_clock::time_point last_focus_check{};
   while (true) {
     apply_pending_display_change();
+    // Border animation follows focus every frame, even when no application is
+    // embedded (otherwise the phase would stay frozen at its last state).
+    if (!command_mode_ && !help_open_ &&
+        spatial_panels_.size() > kCentralIndex &&
+        spatial_panels_[kCentralIndex].enabled &&
+        spatial_panels_[kCentralIndex].renderer != nullptr) {
+      spatial_panels_[kCentralIndex].renderer->set_border_animated(
+          dock_host_ == kCentralIndex && !embedded_targets_.empty());
+    }
+    // Keep keyboard focus on the embedded application while the central
+    // viewport is active. Embedded clients (xterm/vim/emacs) may lose focus
+    // when they map new sub-windows or when the pointer-driven focus reverts
+    // to the root; restore it at a low rate so typing always reaches the app.
+    if (!command_mode_ && !help_open_ && !embedded_targets_.empty()) {
+      const auto focus_now = std::chrono::steady_clock::now();
+      if (last_focus_check.time_since_epoch().count() == 0 ||
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              focus_now - last_focus_check)
+                  .count() >= 500) {
+        last_focus_check = focus_now;
+        Window focus_window = None;
+        int revert_to = 0;
+        XGetInputFocus(dpy, &focus_window, &revert_to);
+        bool focus_on_embedded = false;
+        for (uint64_t target : embedded_targets_) {
+          if (target == focus_window) {
+            focus_on_embedded = true;
+            break;
+          }
+        }
+        if (!focus_on_embedded) {
+          focus_embedded_application();
+        }
+        // Reap embedded clients that exited on their own: without this the
+        // central viewport and profile keep pointing at a dead program.
+        XSetErrorHandler(silent_x_error_handler);
+        bool embedded_dead = false;
+        for (uint64_t target : embedded_targets_) {
+          XWindowAttributes attrs{};
+          if (XGetWindowAttributes(dpy, target, &attrs) == 0) {
+            embedded_dead = true;
+            break;
+          }
+        }
+        // Never restore the default handler: a dead embedded client can
+        // raise BadWindow while we clean up, and the default Xlib handler
+        // would terminate the whole desktop.
+        XSetErrorHandler(loom::x11::x_error_report);
+        if (embedded_dead) {
+          sync_embedded_applications();
+        }
+      }
+    }
     if (timeout_ms > 0) {
       const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - begin);

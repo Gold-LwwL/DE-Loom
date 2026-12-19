@@ -191,7 +191,9 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
     desktop.set_workspace_root(scan_root);
     desktop.create_layout();
     desktop.init_graphics();
-    desktop.embed_xterm();
+    // Restore the user's chosen central application (profile `central_app`);
+    // no app is embedded when the profile has none.
+    desktop.embed_central_application();
 
     // Record a real startup fact so the timeline view has an initial event.
     {
