@@ -1054,6 +1054,79 @@ void LoomDesktop::restore_app_runs() {
   }
 }
 
+void LoomDesktop::poll_embedded_windows() {
+  if (embedded_pids_.empty()) {
+    return;
+  }
+  loom::x11::WindowDiscoverer discoverer(display_);
+  const std::vector<loom::x11::WindowInfo> windows = discoverer.discover();
+
+  // Collect the windows already represented by an activity interval.
+  std::vector<uint64_t> known_windows;
+  for (const AppRun& run : app_runs_) {
+    if (run.window_id != 0) {
+      known_windows.push_back(run.window_id);
+    }
+  }
+
+  // Window-level multi-instance: a single process may map several top-level
+  // windows (e.g. an editor opening a second document). Record an extra
+  // activity interval for each newly seen window of a tracked PID.
+  for (const auto& entry : embedded_pids_) {
+    const pid_t pid = entry.second;
+    if (pid <= 0) {
+      continue;
+    }
+    std::string label;
+    for (const AppRun& run : app_runs_) {
+      if (run.pid == pid) {
+        label = run.label;
+        break;
+      }
+    }
+    if (label.empty()) {
+      continue;
+    }
+    for (const auto& info : windows) {
+      if (info.pid != static_cast<unsigned long>(pid) || !info.is_viewable) {
+        continue;
+      }
+      const uint64_t window = static_cast<uint64_t>(info.window);
+      bool already_tracked = false;
+      for (uint64_t known : known_windows) {
+        if (known == window) {
+          already_tracked = true;
+          break;
+        }
+      }
+      if (already_tracked) {
+        continue;
+      }
+      const int64_t start_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
+      AppRun run;
+      run.activity_id = "act-" + std::to_string(start_ms) + "-" +
+                        std::to_string(++event_counter_);
+      run.label = label;
+      run.pid = pid;
+      run.window_id = window;
+      run.start_ms = start_ms;
+      run.end_ms = 0;
+      run.status = "Running";
+      run.session_id = session_id_;
+      app_runs_.push_back(run);
+      known_windows.push_back(window);
+      record_event("app.lifecycle",
+                   "start activity_id=" + run.activity_id + " app=" + label +
+                       " pid=" + std::to_string(pid) +
+                       " window=" + std::to_string(window) +
+                       " session=" + session_id_ + " status=Running");
+    }
+  }
+}
+
 int LoomDesktop::spatial_panel_for_window(Window window) const {
   for (size_t index = 0; index < spatial_panels_.size(); ++index) {
     const SpatialPanelState& panel = spatial_panels_[index];
@@ -2618,6 +2691,13 @@ std::string LoomDesktop::command_help_text(const std::string& topic) const {
   return help_text(topic);
 }
 
+void LoomDesktop::simulate_display_change(
+    const std::vector<graphics::MonitorInfo>& outputs, bool primary_changed) {
+  graphics::Monitors::ScanResult result;
+  result.outputs = outputs;
+  resize_main_for_display_change(result, primary_changed);
+}
+
 void LoomDesktop::exec_command(const std::string& line) {
   if (operations_ == nullptr) {
     run_desktop_command(line);
@@ -2679,6 +2759,16 @@ std::string expand_home(const std::string& path) {
   return path;
 }
 
+std::string history_file_path(const std::string& profile_path) {
+  std::string path = profile_path.empty() ? "~/.loom/profile.conf" : profile_path;
+  path = expand_home(path);
+  const std::size_t slash = path.find_last_of('/');
+  if (slash == std::string::npos) {
+    return "command_history";
+  }
+  return path.substr(0, slash) + "/command_history";
+}
+
 std::string resolved_path(const std::string& path) {
   const std::string expanded = expand_home(trimmed(path));
   if (expanded.empty()) {
@@ -2702,98 +2792,113 @@ void LoomDesktop::set_profile_path(const std::string& path) {
     return;
   }
   std::ifstream input(expand_home(profile_path_));
-  if (!input) {
-    return;
-  }
-  std::string line;
-  while (std::getline(input, line)) {
-    const std::size_t comment = line.find('#');
-    if (comment != std::string::npos) {
-      line.resize(comment);
-    }
-    const std::size_t separator = line.find('=');
-    if (separator == std::string::npos) {
-      continue;
-    }
-    const std::string key = lowered(trimmed(line.substr(0, separator)));
-    const std::string value = trimmed(line.substr(separator + 1));
-    if (key == "theme" || key == "style") {
-      if (value == "neon") {
-        theme_ = 1;
-      } else if (value == "paper") {
-        theme_ = 2;
-      } else {
-        theme_ = 0;
+  if (input) {
+    std::string line;
+    while (std::getline(input, line)) {
+      const std::size_t comment = line.find('#');
+      if (comment != std::string::npos) {
+        line.resize(comment);
       }
-    } else if (key == "speed") {
-      if (value == "off") {
-        camera_speed_scale_ = 0.0;
-      } else if (value == "slow") {
-        camera_speed_scale_ = 0.35;
-      } else if (value == "fast") {
-        camera_speed_scale_ = 2.5;
-      } else {
-        camera_speed_scale_ = 1.0;
+      const std::size_t separator = line.find('=');
+      if (separator == std::string::npos) {
+        continue;
       }
-    } else if (key == "scan_root") {
-      if (!value.empty()) {
-        workspace_root_ = resolved_path(value);
-      }
-    } else if (key == "central_app") {
-      central_app_ = value;
-    } else if (key == "central_span") {
-      central_span_ = value == "full" ? "full" : "half";
-    } else if (key == "dock") {
-      if (value == "left") {
-        dock_host_ = kNavigationIndex;
-      } else if (value == "right") {
-        dock_host_ = kContextIndex;
-      } else {
-        dock_host_ = kCentralIndex;
-      }
-    } else if (key == "font") {
-      if (!value.empty()) {
-        font_size_ = std::min(40, std::max(8, std::atoi(value.c_str())));
-      }
-    } else if (key.rfind("color.", 0) == 0) {
-      const int role = color_role_index(key.substr(6));
-      float color[3] = {};
-      if (role >= 0 && parse_hex_color(value, color)) {
-        override_active_[role] = true;
-        for (int channel = 0; channel < 3; ++channel) {
-          override_colors_[role][channel] = color[channel];
+      const std::string key = lowered(trimmed(line.substr(0, separator)));
+      const std::string value = trimmed(line.substr(separator + 1));
+      if (key == "theme" || key == "style") {
+        if (value == "neon") {
+          theme_ = 1;
+        } else if (value == "paper") {
+          theme_ = 2;
+        } else {
+          theme_ = 0;
         }
-      }
-    } else if (key.rfind("box.", 0) == 0) {
-      const std::string box_key = key.substr(4);
-      const std::size_t dot = box_key.find_last_of('.');
-      if (dot != std::string::npos && dot > 0) {
-        const std::string name = box_key.substr(0, dot);
-        const std::string field = lowered(box_key.substr(dot + 1));
-        LaunchBox& box = ensure_box(name);
-        if (field == "command") {
-          box.command = value;
-        } else if (field == "arg") {
-          box.args.push_back(value);
-        } else if (field == "env") {
-          const std::size_t equals = value.find('=');
-          if (equals != std::string::npos) {
-            const std::string env_key = trimmed(value.substr(0, equals));
-            const std::string env_value = trimmed(value.substr(equals + 1));
-            bool replaced = false;
-            for (auto& env : box.envs) {
-              if (env.first == env_key) {
-                env.second = env_value;
-                replaced = true;
-                break;
+      } else if (key == "speed") {
+        if (value == "off") {
+          camera_speed_scale_ = 0.0;
+        } else if (value == "slow") {
+          camera_speed_scale_ = 0.35;
+        } else if (value == "fast") {
+          camera_speed_scale_ = 2.5;
+        } else {
+          camera_speed_scale_ = 1.0;
+        }
+      } else if (key == "scan_root") {
+        if (!value.empty()) {
+          workspace_root_ = resolved_path(value);
+        }
+      } else if (key == "central_app") {
+        central_app_ = value;
+      } else if (key == "central_span") {
+        central_span_ = value == "full" ? "full" : "half";
+      } else if (key == "dock") {
+        if (value == "left") {
+          dock_host_ = kNavigationIndex;
+        } else if (value == "right") {
+          dock_host_ = kContextIndex;
+        } else {
+          dock_host_ = kCentralIndex;
+        }
+      } else if (key == "font") {
+        if (!value.empty()) {
+          font_size_ = std::min(40, std::max(8, std::atoi(value.c_str())));
+        }
+      } else if (key.rfind("color.", 0) == 0) {
+        const int role = color_role_index(key.substr(6));
+        float color[3] = {};
+        if (role >= 0 && parse_hex_color(value, color)) {
+          override_active_[role] = true;
+          for (int channel = 0; channel < 3; ++channel) {
+            override_colors_[role][channel] = color[channel];
+          }
+        }
+      } else if (key.rfind("box.", 0) == 0) {
+        const std::string box_key = key.substr(4);
+        const std::size_t dot = box_key.find_last_of('.');
+        if (dot != std::string::npos && dot > 0) {
+          const std::string name = box_key.substr(0, dot);
+          const std::string field = lowered(box_key.substr(dot + 1));
+          LaunchBox& box = ensure_box(name);
+          if (field == "command") {
+            box.command = value;
+          } else if (field == "arg") {
+            box.args.push_back(value);
+          } else if (field == "env") {
+            const std::size_t equals = value.find('=');
+            if (equals != std::string::npos) {
+              const std::string env_key = trimmed(value.substr(0, equals));
+              const std::string env_value = trimmed(value.substr(equals + 1));
+              bool replaced = false;
+              for (auto& env : box.envs) {
+                if (env.first == env_key) {
+                  env.second = env_value;
+                  replaced = true;
+                  break;
+                }
               }
-            }
-            if (!replaced) {
-              box.envs.emplace_back(env_key, env_value);
+              if (!replaced) {
+                box.envs.emplace_back(env_key, env_value);
+              }
             }
           }
         }
       }
+    }
+  }
+  // Restore persisted command history (one command per line).
+  {
+    std::ifstream history(history_file_path(profile_path_));
+    std::string entry;
+    while (std::getline(history, entry)) {
+      if (!entry.empty()) {
+        command_history_.push_back(entry);
+      }
+    }
+    if (command_history_.size() > 200) {
+      command_history_.erase(
+          command_history_.begin(),
+          command_history_.begin() +
+              static_cast<std::ptrdiff_t>(command_history_.size() - 200));
     }
   }
   apply_font_size();
@@ -2959,6 +3064,22 @@ void LoomDesktop::save_profile() {
     }
     for (const std::string& arg : box.args) {
       output << "box." << box.name << ".arg=" << arg << "\n";
+    }
+  }
+  output.close();
+
+  // Persist command history separately (commands may contain '#' or '=').
+  const std::string history_path = history_file_path(path);
+  const std::size_t history_slash = history_path.find_last_of('/');
+  if (history_slash != std::string::npos && history_slash > 0) {
+    std::error_code ec;
+    std::filesystem::create_directories(history_path.substr(0, history_slash),
+                                        ec);
+  }
+  std::ofstream history(history_path);
+  if (history) {
+    for (const std::string& entry : command_history_) {
+      history << entry << "\n";
     }
   }
 }
@@ -4628,6 +4749,7 @@ void LoomDesktop::handle_desktop_key(XEvent& event) {
         if (command_history_.size() > 200) {
           command_history_.erase(command_history_.begin());
         }
+        save_profile();
       }
       history_cursor_ = -1;
       history_draft_.clear();
@@ -5665,6 +5787,9 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
         if (!focus_on_embedded) {
           focus_embedded_application();
         }
+        // Window-level multi-instance: pick up extra top-level windows mapped
+        // by a tracked PID so each window gets its own activity interval.
+        poll_embedded_windows();
         // Reap embedded clients that exited on their own: without this the
         // central viewport and profile keep pointing at a dead program.
         XSetErrorHandler(silent_x_error_handler);

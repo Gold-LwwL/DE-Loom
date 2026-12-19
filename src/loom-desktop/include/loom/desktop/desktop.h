@@ -180,6 +180,9 @@ class LoomDesktop {
   // Desktop profile (plain key=value text). Applied on boot and updated by
   // command-mode changes so a startx session keeps its settings.
   void set_profile_path(const std::string& path);
+  // Persists the current profile and command history to disk (public so tests
+  // and external control can flush state without a UI round-trip).
+  void save_profile();
   void set_theme(int theme);  // 0 dark, 1 neon, 2 paper
   void set_camera_speed_scale(double scale);
 
@@ -290,6 +293,15 @@ class LoomDesktop {
   std::vector<std::string> command_names() const;
   std::string command_help_text(const std::string& topic) const;
   const std::vector<AppRun>& app_runs() const { return app_runs_; }
+  const std::vector<std::string>& command_history() const {
+    return command_history_;
+  }
+
+  // Test hook: apply a synthetic monitor scan through the same reconciliation
+  // path used by the background monitor thread (multi-monitor / hotplug).
+  void simulate_display_change(
+      const std::vector<graphics::MonitorInfo>& outputs,
+      bool primary_changed = true);
 
  private:
   void create_container(LayoutContainer& target);
@@ -316,6 +328,10 @@ class LoomDesktop {
   void reload_content();
   // Rebuilds app_runs_ from persisted `app.lifecycle` events (boot recovery).
   void restore_app_runs();
+  // Window-level multi-instance: polls the X11 window tree for new top-level
+  // windows belonging to already-tracked PIDs and records an extra AppRun for
+  // each (so one process opening several windows produces several intervals).
+  void poll_embedded_windows();
   // Closes the open activity interval for `activity_id` and persists it.
   void close_app_run(const std::string& activity_id,
                      const std::string& status,
@@ -336,7 +352,6 @@ class LoomDesktop {
   void stop_scheduler();
   void apply_color_overrides();
   void apply_font_size();
-  void save_profile();
   void handle_spatial_event(XEvent& event);
   void handle_desktop_key(XEvent& event);
   void install_shortcut_grabs();

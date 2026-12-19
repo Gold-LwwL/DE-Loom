@@ -35,11 +35,14 @@ class Monitors {
 
   const std::vector<MonitorInfo>& outputs() const { return outputs_; }
 
- private:
-  static std::vector<std::string> names_of(const std::vector<MonitorInfo>& outputs);
+  // Change detection exposed for tests / external probes.
   std::vector<std::string> detect_added(const std::vector<MonitorInfo>& outputs);
   std::vector<std::string> detect_removed(const std::vector<MonitorInfo>& outputs,
                                           const std::string& prev_names);
+  void set_last_names(const std::string& names) { last_names_ = names; }
+
+ private:
+  static std::vector<std::string> names_of(const std::vector<MonitorInfo>& outputs);
 
   loom::x11::DisplayConnection* display_ = nullptr;
   std::vector<MonitorInfo> outputs_;
