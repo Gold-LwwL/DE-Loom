@@ -26,7 +26,8 @@ PermissionScope permission_for_verb(const std::string& verb) {
       verb == "font" || verb == "color" || verb == "close" ||
       verb == "quit" || verb == "request" || verb == "answer" ||
       verb == "approve" || verb == "cancel" || verb == "run" ||
-      verb == "move_object" || verb == "link_objects") {
+      verb == "move_object" || verb == "link_objects" || verb == "move" ||
+      verb == "link" || verb == "timeline") {
     return PermissionScope::LocalReversible;
   }
   return PermissionScope::ReadOnly;

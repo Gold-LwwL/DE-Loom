@@ -820,7 +820,9 @@ bool SpatialRenderer::pick_node(float ndc_x, float ndc_y) {
 
 bool SpatialRenderer::pick_node_in(const Camera& camera, const Scene& scene,
                                    float ndc_x, float ndc_y,
-                                   std::string& picked_id) {
+                                   std::string& picked_id,
+                                   const std::vector<std::string>& skip_ids,
+                                   double max_distance) {
   picked_id.clear();
   Camera probe = camera;
   probe.update_view();
@@ -831,6 +833,10 @@ bool SpatialRenderer::pick_node_in(const Camera& camera, const Scene& scene,
 
   double best = 1e30;
   for (const auto& node : scene.nodes()) {
+    if (std::find(skip_ids.begin(), skip_ids.end(), node.spec.id) !=
+        skip_ids.end()) {
+      continue;
+    }
     const float x = static_cast<float>(node.spec.position[0]);
     const float y = static_cast<float>(node.spec.position[1]);
     const float z = static_cast<float>(node.spec.position[2]);
@@ -846,7 +852,7 @@ bool SpatialRenderer::pick_node_in(const Camera& camera, const Scene& scene,
     const double dx = cx / cw - ndc_x;
     const double dy = cy / cw - ndc_y;
     const double distance = dx * dx + dy * dy;
-    if (distance < best) {
+    if (distance < best && distance <= max_distance) {
       best = distance;
       picked_id = node.spec.id;
     }

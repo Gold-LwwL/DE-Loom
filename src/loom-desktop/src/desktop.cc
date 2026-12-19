@@ -55,6 +55,21 @@ namespace {
 
 int color_role_index(const std::string& role);
 bool parse_hex_color(const std::string& text, float out[3]);
+std::string trimmed(const std::string& value);
+std::string lowered(std::string value);
+
+std::string payload_field(const std::string& payload,
+                          const std::string& key) {
+  const std::string needle = key + "=";
+  const std::size_t pos = payload.find(needle);
+  if (pos == std::string::npos) {
+    return std::string();
+  }
+  const std::size_t begin = pos + needle.size();
+  const std::size_t end = payload.find(' ', begin);
+  return payload.substr(begin, end == std::string::npos ? std::string::npos
+                                                        : end - begin);
+}
 
 // Epoch milliseconds -> local wall-clock text for the timeline surface.
 std::string format_clock_ms(int64_t timestamp_ms, bool with_seconds) {
@@ -1512,9 +1527,10 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
       const float ndc_x = 2.0f * static_cast<float>(x) / attrs.width - 1.0f;
       const float ndc_y = 1.0f - 2.0f * static_cast<float>(y) / attrs.height;
       std::string picked;
+      static const std::vector<std::string> kSkipIds = {"app", "sel"};
       if (!panel.renderer->pick_node_in(panel.camera, panel.scene, ndc_x, ndc_y,
-                                        picked) ||
-          picked.empty() || picked == "app" || picked == "sel") {
+                                        picked, kSkipIds) ||
+          picked.empty()) {
         return std::string();
       }
       return picked;
@@ -1528,9 +1544,9 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
       op.operation_id = std::string(type) + "-" +
                         std::to_string(++event_counter_);
       op.idempotency_key = op.operation_id;
-      op.params.at("panel") = std::to_string(panel_index);
-      op.params.at("dx") = std::to_string(dx);
-      op.params.at("dy") = std::to_string(dy);
+      op.params["panel"] = std::to_string(panel_index);
+      op.params["dx"] = std::to_string(dx);
+      op.params["dy"] = std::to_string(dy);
       if (factor != nullptr && factor[0] != '\0') {
         op.params["factor"] = factor;
       }
@@ -1636,9 +1652,9 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
           op.operation_id = "move-object-" + std::to_string(++event_counter_);
           op.idempotency_key = op.operation_id;
           op.params["object_id"] = panel.drag_object_id;
-          op.params.at("x") = std::to_string(spec->position[0]);
-          op.params.at("y") = std::to_string(spec->position[1]);
-          op.params.at("z") = std::to_string(spec->position[2]);
+          op.params["x"] = std::to_string(spec->position[0]);
+          op.params["y"] = std::to_string(spec->position[1]);
+          op.params["z"] = std::to_string(spec->position[2]);
           operations_->execute(op);
         } else if (!panel.moved) {
           loom::interaction::Operation op;
@@ -1842,6 +1858,13 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
                          " error=" + result.error);
       });
 
+  auto say = [this](const std::string& text) {
+    header_message_ = text;
+    header_message_until_ = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(6);
+    update_header_hud();
+  };
+
   auto register_command = [this](const char* type) {
     loom::interaction::OperationHandler handler;
     handler.operation_type = type;
@@ -1875,46 +1898,115 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     }
     return loom::interaction::OperationResult::accepted(op, "object selected");
   };
+  // F1 enters the command interface; this is a UI state change routed
+  // through the same OperationEngine as every other shortcut.
+  loom::interaction::OperationHandler command_mode_handler;
+  command_mode_handler.operation_type = "command_mode";
+  command_mode_handler.action = [this](const loom::interaction::Operation& op) {
+    enter_command_mode();
+    return loom::interaction::OperationResult::accepted(op, "command mode");
+  };
+  operations_->register_operation(command_mode_handler);
+
   operations_->register_operation(select_object_handler);
 
-  loom::interaction::OperationHandler move_handler;
-  move_handler.operation_type = "move_object";
-  move_handler.action = [this](const loom::interaction::Operation& op) {
-    const auto id = op.params.find("object_id");
-    if (id == op.params.end() || object_store_ == nullptr) {
+  auto do_move = [this, say](const loom::interaction::Operation& op,
+                        const std::string& object_id, double x, double y,
+                        double z) -> loom::interaction::OperationResult {
+    if (object_store_ == nullptr || object_id.empty()) {
       return loom::interaction::OperationResult::denied("missing object_id");
     }
-    const double x = std::atof(op.params.at("x").c_str());
-    const double y = std::atof(op.params.at("y").c_str());
-    const double z = std::atof(op.params.at("z").c_str());
-    if (!object_store_->set_spatial_transform(id->second, x, y, z, 0.0, 0.0,
+    if (!object_store_->set_spatial_transform(object_id, x, y, z, 0.0, 0.0,
                                               0.0, 1.0, 1.0, 1.0)) {
       return loom::interaction::OperationResult::denied("object not found");
     }
+    record_event("object.moved",
+                 "object_id=" + object_id + " x=" + std::to_string(x) +
+                     " y=" + std::to_string(y) + " z=" + std::to_string(z),
+                 loom::platform::Severity::Info, op.operation_id, "");
     reload_content();
+    say("对象已移动: " + object_id);
     return loom::interaction::OperationResult::accepted(op, "object moved");
+  };
+
+  loom::interaction::OperationHandler move_handler;
+  move_handler.operation_type = "move_object";
+  move_handler.action = [this, do_move](
+                            const loom::interaction::Operation& op) {
+    const auto id = op.params.find("object_id");
+    const auto x = op.params.find("x");
+    const auto y = op.params.find("y");
+    const auto z = op.params.find("z");
+    if (id == op.params.end() || x == op.params.end() ||
+        y == op.params.end() || z == op.params.end()) {
+      return loom::interaction::OperationResult::denied("missing move params");
+    }
+    return do_move(op, id->second, std::atof(x->second.c_str()),
+                   std::atof(y->second.c_str()), std::atof(z->second.c_str()));
   };
   operations_->register_operation(move_handler);
 
+  loom::interaction::OperationHandler move_command_handler;
+  move_command_handler.operation_type = "move";
+  move_command_handler.action = [this, do_move](
+                                    const loom::interaction::Operation& op) {
+    if (op.targets.size() < 4) {
+      return loom::interaction::OperationResult::denied(
+          "用法: move <对象ID> <x> <y> <z>");
+    }
+    return do_move(op, op.targets[0], std::atof(op.targets[1].c_str()),
+                   std::atof(op.targets[2].c_str()),
+                   std::atof(op.targets[3].c_str()));
+  };
+  operations_->register_operation(move_command_handler);
+
+  auto do_link = [this, say](const loom::interaction::Operation& op,
+                        const std::string& from, const std::string& to,
+                        const std::string& kind)
+      -> loom::interaction::OperationResult {
+    if (object_store_ == nullptr || from.empty() || to.empty()) {
+      return loom::interaction::OperationResult::denied("missing relation ends");
+    }
+    if (!object_store_->add_relation(from, to, kind, "desktop")) {
+      return loom::interaction::OperationResult::denied("relation failed");
+    }
+    record_event("object.linked",
+                 "from=" + from + " to=" + to + " relation=" + kind,
+                 loom::platform::Severity::Info, op.operation_id, "");
+    reload_content();
+    say("关系已建立: " + from + " -> " + to);
+    return loom::interaction::OperationResult::accepted(op, "relation linked");
+  };
+
   loom::interaction::OperationHandler link_handler;
   link_handler.operation_type = "link_objects";
-  link_handler.action = [this](const loom::interaction::Operation& op) {
+  link_handler.action = [this, do_link](
+                            const loom::interaction::Operation& op) {
     const auto from = op.params.find("from");
     const auto to = op.params.find("to");
-    if (from == op.params.end() || to == op.params.end() ||
-        object_store_ == nullptr) {
+    if (from == op.params.end() || to == op.params.end()) {
       return loom::interaction::OperationResult::denied("missing relation ends");
     }
     const auto relation = op.params.find("relation");
     const std::string kind = relation == op.params.end() ? "spatial"
                                                          : relation->second;
-    if (!object_store_->add_relation(from->second, to->second, kind, "desktop")) {
-      return loom::interaction::OperationResult::denied("relation failed");
-    }
-    reload_content();
-    return loom::interaction::OperationResult::accepted(op, "relation linked");
+    return do_link(op, from->second, to->second, kind);
   };
   operations_->register_operation(link_handler);
+
+  loom::interaction::OperationHandler link_command_handler;
+  link_command_handler.operation_type = "link";
+  link_command_handler.action = [this, do_link](
+                                    const loom::interaction::Operation& op) {
+    if (op.targets.size() < 2) {
+      return loom::interaction::OperationResult::denied(
+          "用法: link <对象ID> <对象ID> [关系]");
+    }
+    const std::string kind =
+        op.targets.size() > 2 ? op.targets[2] : "spatial";
+    return do_link(op, op.targets[0], op.targets[1], kind);
+  };
+  operations_->register_operation(link_command_handler);
 
   loom::interaction::OperationHandler camera_orbit_handler;
   camera_orbit_handler.operation_type = "camera_orbit";
@@ -2015,6 +2107,199 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     return loom::interaction::OperationResult::accepted(op, "timeline replay");
   };
   operations_->register_operation(replay_handler);
+
+  loom::interaction::OperationHandler compare_handler;
+  compare_handler.operation_type = "compare";
+  compare_handler.action = [this, say](
+                               const loom::interaction::Operation& op) {
+    std::istringstream input(
+        op.params.count("raw") ? op.params.at("raw") : std::string());
+    std::string verb;
+    std::string kind;
+    input >> verb >> kind;
+    std::string id;
+    std::getline(input, id);
+    id = trimmed(id);
+    std::string type = lowered(kind);
+    if (type != "object" && type != "task") {
+      if (!id.empty()) {
+        id = kind + " " + id;
+      } else {
+        id = kind;
+      }
+      type.clear();
+    }
+    if (id.empty()) {
+      return loom::interaction::OperationResult::denied(
+          "用法: compare object|task <ID>");
+    }
+    auto find_object = [this](const std::string& query,
+                              loom::object::Object& out) {
+      if (object_store_ == nullptr) {
+        return false;
+      }
+      if (object_store_->get(query, out)) {
+        return true;
+      }
+      const auto ids = object_store_->search(query);
+      return !ids.empty() && object_store_->get(ids.front(), out);
+    };
+    auto find_task = [this](const std::string& query) -> const loom::task::Task* {
+      if (task_store_ == nullptr) {
+        return nullptr;
+      }
+      tasks_ = task_store_->load_all();
+      for (const auto& task : tasks_) {
+        if (task.task_id == query || task.identity == query) {
+          return &task;
+        }
+      }
+      return nullptr;
+    };
+    if (type.empty() || type == "object") {
+      loom::object::Object object;
+      if (find_object(id, object)) {
+        double x = 0.0;
+        double y = 0.0;
+        double z = 0.0;
+        double rx = 0.0;
+        double ry = 0.0;
+        double rz = 0.0;
+        double sx = 1.0;
+        double sy = 1.0;
+        double sz = 1.0;
+        const bool has_transform = object_store_->get_spatial_transform(
+            object.object_id, x, y, z, rx, ry, rz, sx, sy, sz);
+        std::vector<loom::platform::EventEnvelope> events;
+        if (event_store_ != nullptr) {
+          event_store_->load_events_matching(object.object_id, events);
+        }
+        const loom::platform::EventEnvelope* last_move = nullptr;
+        for (const auto& event : events) {
+          if (event.event_type == "object.moved") {
+            last_move = &event;
+          }
+        }
+        std::string text = "对象 " + object.object_id + " · 当前 ";
+        if (has_transform) {
+          text += "x=" + std::to_string(x) + " y=" + std::to_string(y) +
+                  " z=" + std::to_string(z);
+        } else {
+          text += "无空间位置";
+        }
+        if (last_move != nullptr) {
+          text += " · 历史 x=" + payload_field(last_move->payload, "x") +
+                  " y=" + payload_field(last_move->payload, "y") +
+                  " z=" + payload_field(last_move->payload, "z") + " · " +
+                  format_clock_ms(last_move->occurred_at_ms, true);
+        } else {
+          text += " · 无移动历史";
+        }
+        say(text);
+        return loom::interaction::OperationResult::accepted(op, text);
+      }
+      if (!type.empty()) {
+        return loom::interaction::OperationResult::denied("对象不存在: " + id);
+      }
+    }
+    if (type.empty() || type == "task") {
+      const loom::task::Task* task = find_task(id);
+      if (task != nullptr) {
+        std::vector<loom::platform::EventEnvelope> events;
+        if (event_store_ != nullptr) {
+          event_store_->load_events_matching(task->task_id, events);
+        }
+        const loom::platform::EventEnvelope* last_transition = nullptr;
+        for (const auto& event : events) {
+          if (event.event_type == "task.transition") {
+            last_transition = &event;
+          }
+        }
+        std::string text = "任务 " + task->task_id + " · 当前 " +
+                           loom::task::to_string(task->state);
+        if (last_transition != nullptr) {
+          text += " · 历史 " + last_transition->payload + " · " +
+                  format_clock_ms(last_transition->occurred_at_ms, true);
+        } else {
+          text += " · 无状态历史";
+        }
+        say(text);
+        return loom::interaction::OperationResult::accepted(op, text);
+      }
+      if (type == "task") {
+        return loom::interaction::OperationResult::denied("任务不存在: " + id);
+      }
+    }
+    return loom::interaction::OperationResult::denied("未找到对象或任务: " + id);
+  };
+  operations_->register_operation(compare_handler);
+
+  loom::interaction::OperationHandler timeline_command_handler;
+  timeline_command_handler.operation_type = "timeline";
+  timeline_command_handler.action = [this, say](
+                                        const loom::interaction::Operation& op) {
+    if (!timeline_.initialized) {
+      return loom::interaction::OperationResult::accepted(op,
+                                                          "时间轴尚未初始化");
+    }
+    const std::string action =
+        op.targets.size() > 0 ? lowered(op.targets[0]) : std::string();
+    const std::string value =
+        op.targets.size() > 1 ? lowered(op.targets[1]) : std::string();
+    if (action == "replay") {
+      if (value == "on") {
+        timeline_.replay = true;
+      } else if (value == "off") {
+        timeline_.replay = false;
+      } else {
+        timeline_.replay = !timeline_.replay;
+      }
+      if (timeline_.replay) {
+        timeline_.replay_cursor_ms = static_cast<double>(
+            timeline_.center_ms - timeline_.window_ms / 2);
+      }
+      refresh_timeline_panel(true);
+      say(timeline_.replay ? "时间轴回放已开启" : "时间轴回放已关闭");
+      return loom::interaction::OperationResult::accepted(
+          op, timeline_.replay ? "回放已开启" : "回放已关闭");
+    }
+    if (action == "zoom") {
+      double factor = 1.0;
+      if (value == "in") {
+        factor = 0.8;
+      } else if (value == "out") {
+        factor = 1.25;
+      } else if (!value.empty()) {
+        factor = std::atof(value.c_str());
+      }
+      timeline_.window_ms = std::max<int64_t>(
+          kTimelineMinWindowMs,
+          std::min<int64_t>(
+              kTimelineMaxWindowMs,
+              static_cast<int64_t>(timeline_.window_ms * factor)));
+      refresh_timeline_panel(true);
+      say("时间轴已缩放");
+      return loom::interaction::OperationResult::accepted(op, "时间轴已缩放");
+    }
+    if (action == "pan") {
+      const double seconds =
+          op.targets.size() > 2 ? std::atof(op.targets[2].c_str()) : 60.0;
+      int64_t delta = static_cast<int64_t>(seconds * 1000.0);
+      if (value == "left") {
+        delta = -delta;
+      }
+      timeline_.center_ms += delta;
+      if (timeline_.replay) {
+        timeline_.replay_cursor_ms += static_cast<double>(delta);
+      }
+      refresh_timeline_panel(true);
+      say("时间轴已平移");
+      return loom::interaction::OperationResult::accepted(op, "时间轴已平移");
+    }
+    return loom::interaction::OperationResult::denied(
+        "用法: timeline replay|zoom|pan ...");
+  };
+  operations_->register_operation(timeline_command_handler);
 
   if (scheduler_ != nullptr) {
     scheduler_->set_worker_factory(
@@ -2526,6 +2811,12 @@ std::vector<CommandDoc> command_docs() {
       {"cancel <任务ID>", "取消排队/运行中的任务（运行中发送协作取消信号）"},
       {"events [数量]", "查看最近事件及关联 ID"},
       {"history object|task <ID>", "按对象或任务查询时间轴历史"},
+      {"compare object|task <ID>", "对比当前状态与最近历史事件"},
+      {"timeline replay [on|off]", "时间轴回放开关"},
+      {"timeline zoom in|out", "时间轴缩放"},
+      {"timeline pan left|right [秒]", "时间轴平移"},
+      {"move <对象ID> <x> <y> <z>", "通过命令移动对象空间位置"},
+      {"link <对象ID> <对象ID> [关系]", "建立对象空间关系"},
       {"app <名称|close>", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭"},
       {"close", "关闭当前嵌入应用（等价 app close，快捷键 F8）"},
       {"apps", "列出可嵌入的内置应用"},
@@ -3144,6 +3435,9 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       text += event.event_type;
       if (!event.payload.empty()) text += "[" + event.payload + "]";
     }
+    if (text.size() > 180) {
+      text = text.substr(0, 180) + " ...";
+    }
     feedback(events.empty() ? "没有历史记录: " + id
                             : kind + " " + id + " · " + text);
     refresh_timeline_panel(true);
@@ -3537,7 +3831,7 @@ void LoomDesktop::install_shortcut_grabs() {
     return op;
   };
   std::vector<loom::interaction::ShortcutEntry> entries = {
-      {"F1", make("help")}, {"F2", make("next_object")},
+      {"F1", make("command_mode")}, {"F2", make("next_object")},
       {"F3", make("toggle_replay")}, {"F4", make("refresh")},
       {"F8", make("close_app")}};
   shortcuts_->add_profile("desktop", entries);

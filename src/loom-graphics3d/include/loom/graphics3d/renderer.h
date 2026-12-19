@@ -82,7 +82,9 @@ class SpatialRenderer {
   // by embedded desktop panels whose scene is not the renderer-owned one).
   // Pure math: no GL state is changed; returns the picked node id.
   bool pick_node_in(const Camera& camera, const Scene& scene, float ndc_x,
-                    float ndc_y, std::string& picked_id);
+                    float ndc_y, std::string& picked_id,
+                    const std::vector<std::string>& skip_ids = {},
+                    double max_distance = 0.02);
 
   // Capability / diagnostics.
   GLContext& context() { return context_; }
