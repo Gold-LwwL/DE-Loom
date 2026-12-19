@@ -1,0 +1,138 @@
+# P8 — Command surface and live X validation (2026-12-17)
+
+Environment: Gentoo Linux, X.Org 1.21.1.26, display :0 on vt7,
+`startx -- :0 vt7` with `~/.xinitrc -> build/tools/loom-desktop`.
+Workspace scan root: /media/DE-loom/Loom/src (4190 objects).
+
+## Verification steps
+
+1. Start X session; desktop renders all five regions (header, navigation,
+   central viewport, context, timeline) plus the embedded xterm client.
+   Evidence: desktop-initial-2026-12-17.png.
+2. Press F1 to enter DE command mode, type `help`, press Enter.
+   Header expands and lists every supported DE command in readable text:
+   help/reload/style/speed/scan/status/objects/select/tasks/task/app.
+   Evidence: command-panel-open-2026-12-17.png.
+   (The panel was later extended with apps/boxes/box/layout/font/color;
+   see command-panel-box-2026-12-17.png.)
+3. Press Esc: help panel closes and header height is restored.
+   The help panel grabs the keyboard so keys reach the DE even while an
+   embedded application owns focus.
+   Evidence: command-panel-closed-2026-12-17.png.
+4. Press F2: navigation selection and 3D views advance to the next object.
+   Evidence: object-next-f2-2026-12-17.png.
+5. Press F3: timeline switches from 实时 to 回放.
+   Evidence: timeline-replay-f3-2026-12-17.png.
+
+## Automated tests
+
+`ctest --test-dir build --output-on-failure` with DISPLAY=:0:
+20/20 passed, including the real X11 tests x11_basic_window,
+x11_reparent and x11_input_focus.
+
+## Notes
+
+- `tools/loom_http_desktop.py` is intentionally untracked. It exposes a
+  read-only snapshot plus `/key`, `/type`, `/click`, `/api/commands` and
+  `/api/state`. Command links send F1 first so input always reaches the DE
+  command mode instead of the embedded xterm.
+- The command surface controls Loom DE itself; it is not a shell replacement
+  and does not drive xterm directly.
+
+## Launch box and appearance commands (added 2026-12-17)
+
+- `boxes` / `box <name> create|env|cmd|arg|run|show|del` store a named
+  launch box: environment variables (`KEY=VALUE` or `KEY VALUE`), start
+  command and extra arguments. Boxes persist to ~/.loom/profile.conf and
+  are restored on the next session.
+- Injection check: `box probe env loomenv hi`, `box probe cmd
+  /tmp/loomprobe`, `box probe arg one`, `box probe arg two`, then
+  `box probe run`. The launched process received argv "one two" and
+  environment `loomenv=hi` (probe reported count=2 / all=one two /
+  env=hi), exercising the fork/setenv/execvp path used by `box run`.
+- `layout navigation 300`, `font 18`, `color grid ff3355` resize regions,
+  change font size and override palette roles (bg/grid/node/warn/alert);
+  all values persist to the profile. Evidence:
+  config-layout-font-2026-12-17.png, config-color-grid-2026-12-17.png.
+- Every box/layout/font/color/style/speed/app action records a timeline
+  event and the bottom timeline HUD shows it as "最近 <payload>"
+  (e.g. 最近 run ui). Evidence: box-run-app-final-2026-12-17.png,
+  box-config-show-2026-12-17.png.
+- `box <name> del` removes the box and updates the persisted profile.
+
+Note: the `keyinject` XTest helper drops some symbols (`_`, `/`, `.`)
+from synthetic key events; physical keyboards are unaffected. Commands
+that need such characters were driven via the persisted profile plus the
+`KEY VALUE` form of `box ... env`.
+
+## Central application selection (added 2026-12-17)
+
+- The desktop no longer force-embeds xterm at startup. It restores the
+  application recorded in the profile field `central_app`; when the field
+  is empty the central viewport shows the pure 3D scene.
+- `app <名称>` embeds xterm/vim/emacs/nano/htop/... into the central
+  viewport and persists `central_app=<名称>`; `app close` detaches/hides
+  every embedded client and clears the field. Evidence:
+  central-app-vim-2026-12-17.png, central-app-close-2026-12-17.png,
+  central-app-none-2026-12-17.png.
+- Restart check: with `central_app=vim`, the next session automatically
+  re-embedded vim in the central viewport. Evidence:
+  central-app-restore-2026-12-17.png.
+- The header status line now shows `F1 命令`, and the navigation panel
+  title reflects the current app (`应用工作区 · vim|无嵌入`).
+
+## Keyboard focus and animated central border (added 2026-12-17)
+
+- Keyboard focus is now kept on the embedded application while the central
+  viewport is active: leaving command mode/help returns focus to the app,
+  and a low-rate focus check in the UI loop restores it if an embedded
+  client loses it. Verified by pressing `i` with the vim embed focused:
+  vim entered INSERT mode (vim-focus-insert-2026-12-17.png).
+- The central renderer draws an animated marching-dashes border; two frames
+  one second apart show the dashes advanced
+  (central-border-animated-2026-12-17.png). The border stays visible around
+  the embedded window because the embed rect keeps a margin.
+
+## Timeline surface, layout commands and clean app exit (2026-12-17)
+
+- Command interface: `central full|half` and `dock left|center|right` are
+  executed from the F1 command panel and persisted. Evidence:
+  central-half-2026-12-17.png, central-full-2026-12-17.png,
+  dock-left-2026-12-17.png, dock-right-2026-12-17.png.
+- Animation stop: with `speed=off` the navigation 3D cluster is pixel
+  identical across two frames two seconds apart (md5 match,
+  rotation-stopped-a/b-2026-12-17.png).
+- vim exit: `:q` from the focused embed closes vim, the desktop stays alive,
+  the viewport returns to `无嵌入`, and the profile no longer restores the
+  dead program. A BadWindow raised during cleanup no longer terminates the
+  process because the X error handler is never restored to the default.
+  Evidence: vim-quit-desktop-alive-2026-12-17.png.
+- Timeline rebuilt as a Cairo surface: five divisions (past 3 / future 2),
+  four labelled lanes (系统/任务/应用/配置), local-time axis and tick labels,
+  application run intervals, planned-task outline intervals, per-severity
+  marker shapes, live wall-clock scrolling, and pointer hit-testing against
+  the marker geometry. Evidence: timeline-cairo-live-2026-12-17.png,
+  timeline-cairo-closeup-2026-12-17.png.
+- HTTP debug service is stopped (port 8000 free, no loom_http_desktop
+  process); the web helper remains untracked on disk only.
+- Regression: `ctest` 20/20 passed, `git diff --check` clean.
+
+## vim exit, focus-aware border and calendar scale (2026-12-17)
+
+- vim exit paths: embedded vim now starts with `cnoreabbrev q q!`, so `:q`
+  leaves directly even with a modified buffer (verified: window count drops
+  to 0 and the desktop stays alive,
+  vim-modified-colon-q-exits-2026-12-17.png). A generic force path is bound
+  to F8 / the `close` command (`app close`): it terminates only PIDs Loom
+  launched via SIGTERM then SIGKILL, hides the client window, closes the run
+  interval and clears the profile. Evidence:
+  app-force-close-f8-2026-12-17.png.
+- The central marching-ants border is focus-driven: it advances while the
+  embedded application is focused and freezes when no application is docked
+  (identical frames two seconds apart, border-static-no-focus-2026-12-17.png
+  vs border-animated-focused-2026-12-17.png).
+- Timeline date scale: divisions containing events/tasks/spans show clock
+  times, empty divisions fall back to weekday / day / month depending on the
+  window span, and the main axis plus header always show the full local date
+  and weekday (2026-12-17 周四). Evidence:
+  timeline-date-scale-2026-12-17.png.
