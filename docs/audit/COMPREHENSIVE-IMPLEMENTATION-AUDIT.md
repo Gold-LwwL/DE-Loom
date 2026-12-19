@@ -13,7 +13,7 @@
 | 统一命令注册 | DONE | src/loom-desktop/src/desktop.cc | `command_specs()`、`CommandSpec`、`set_task_services()` | `command_specs()` 同时驱动 `register_command`、`help_text`、Tab 补全 | test_app_lifecycle | F1 后 `help` 列出全部命令 | 无 |
 | Tab 补全 | DONE | src/loom-desktop/src/desktop.cc | `completion_candidates_for()`、`apply_completion()`、`handle_desktop_key()` | 键盘 Tab → 候选计算 → 唯一匹配自动补全 / 多候选循环 | test_app_lifecycle（注册表） | `ap`+Tab 显示 `app/apps/approve`，再次 Tab 循环 | 候选排序按长度优先，非严格字典序 |
 | 上下文帮助 `?` | DONE | src/loom-desktop/src/desktop.cc | `handle_desktop_key()`、`open_help()`、`help_text()` | `?` 在行首/空格后触发 → `open_help(topic)` | test_app_lifecycle | `app ?`、`timeline ?` 显示参数/子命令/示例 | 无 |
-| 命令历史 | DONE | src/loom-desktop/src/desktop.cc | `handle_desktop_key()`、`command_history_` | Enter 写入历史，Up/Down 回溯 | 手动验证 | 执行 `status` 后 Up 召回 | 仅会话内，未持久化 |
+| 命令历史 | DONE | src/loom-desktop/src/desktop.cc | `handle_desktop_key()`、`command_history_`、`history_file_path()`、`save_profile()` | Enter 写入历史并持久化到 `command_history` 文件，`set_profile_path()` 启动时恢复 | test_persist | 重启后 Up 召回上一会话命令 | 无 |
 | 命令执行真实功能 | DONE | src/loom-desktop/src/desktop.cc | `exec_command()`、`run_desktop_command()`、`OperationEngine` | 命令 → OperationEngine → 桌面操作 | test_desktop_e2e | `app`、`box`、`timeline`、`status` 均生效 | 无 |
 
 ## 2. 软件生命周期
@@ -24,7 +24,7 @@
 | 启动/退出采集 | DONE | src/loom-desktop/src/desktop.cc | `embed_application()`、`close_embedded_applications()`、`sync_embedded_applications()` | fork+PID 匹配窗口 → 记录 `app.lifecycle` start/end | test_app_lifecycle | xterm 启动/关闭均产生事件 | 无 |
 | 异常退出识别 | DONE | src/loom-desktop/src/desktop.cc | `restore_app_runs()` | 启动时检查未闭合区间，进程不存在则标记 Crashed | test_app_lifecycle | 重启后历史区间恢复 | 无 |
 | 持久化 | DONE | src/loom-desktop/src/desktop.cc | `record_event()`、`EventStore` | `app.lifecycle` 写入共享 EventStore | test_app_lifecycle | 重启后区间恢复 | 无 |
-| 多实例/多窗口 | PARTIAL | src/loom-desktop/src/desktop.cc | `embed_application()` | 每次启动生成独立 activity_id | test_app_lifecycle | 同一应用多次启动产生多个区间 | 窗口级多实例未单独建模（以进程为单位） |
+| 多实例/多窗口 | DONE | src/loom-desktop/src/desktop.cc | `embed_application()`、`poll_embedded_windows()` | 每次启动生成独立 activity_id；`poll_embedded_windows()` 轮询同一 PID 的新窗口并追加区间 | test_app_lifecycle、test_multiwin | 同一应用多次启动产生多个区间；同一进程两个窗口产生两个区间 | 无 |
 
 ## 3. 多轨时间轴
 
@@ -45,6 +45,7 @@
 | 3D 场景 | DONE | src/loom-graphics3d/src/renderer.cc | `SpatialRenderer` | 每个区域一个 GLX 面板 | test_graphics3d | 截图 3D 节点/网格可见 | 无 |
 | X11 应用嵌入 | DONE | src/loom-desktop/src/desktop.cc | `embed_application()`、`ReparentEngine` | fork → PID 匹配 → reparent 到中央容器 | test_desktop_e2e | xterm/vim 嵌入中央区 | 无 |
 | 焦点边框 | DONE | src/loom-desktop/src/desktop.cc | `set_border_animated()` | 焦点在中央区时流动边框 | 手动验证 | 截图边框可见 | 无 |
+| 多显示器 | DONE | src/loom-desktop/src/desktop.cc、src/loom-graphics/src/monitors.cc | `resize_main_for_display_change()`、`simulate_display_change()`、`Monitors::detect_added/detect_removed` | 后台监控线程扫描 → `store_display_scan()` → UI 线程重排；测试钩子走同一路径 | test_persist | 合成输出触发主窗口重排 | 真实多屏硬件环境待验证 |
 
 ## 5. 系统模块打通
 
@@ -64,6 +65,5 @@ TASK2 的核心目标已落地：
 - 桌面：五区域、3D、X11 嵌入、焦点边框。
 
 剩余问题：
-- 命令历史仅会话内，未持久化。
-- 多实例以进程为单位，窗口级多实例未单独建模。
+- 真实多显示器硬件环境下的端到端验证（当前用合成输出钩子验证重排路径）。
 - 时间轴最多显示 8 条应用轨道。
