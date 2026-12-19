@@ -149,6 +149,11 @@ class LoomDesktop {
   // integration tests and programmatic desktop control.
   void execute_command(const std::string& line);
 
+  // Timeline history lookup by object or task id (events persisted in the
+  // shared EventStore).
+  std::vector<loom::platform::EventEnvelope> history_for(
+      const std::string& kind, const std::string& id) const;
+
   // Main desktop window id, exposed for real-X11 command-mode tests.
   Window main_window_id() const { return main_window_id_; }
 
@@ -261,6 +266,10 @@ class LoomDesktop {
     return frame_stats_.summary();
   }
 
+  // Public command entry for testing and external control.
+  void exec_command(const std::string& line);
+  void enter_command_mode();
+
  private:
   void create_container(LayoutContainer& target);
   void application_rect(int& x, int& y, int& w, int& h) const;
@@ -278,12 +287,10 @@ class LoomDesktop {
   void refresh_central_panel();
   void update_header_hud();
   void update_timeline_hud();
-  void enter_command_mode();
   void leave_command_mode();
   void open_help(const std::string& topic);
   void close_help();
   void update_command_hud();
-  void exec_command(const std::string& line);
   void run_desktop_command(const std::string& line);
   void reload_content();
   void apply_theme(int theme);
@@ -381,6 +388,18 @@ class LoomDesktop {
     graphics3d::Camera camera;
     bool enabled = false;
     int region_index = -1;
+    bool camera_user_controlled = false;
+    double camera_theta_x = 0.0;
+    double camera_theta_y = 0.0;
+    bool dragging_object = false;
+    bool dragging_camera = false;
+    bool panning_camera = false;
+    bool moved = false;
+    std::string drag_object_id;
+    int drag_last_x = 0;
+    int drag_last_y = 0;
+    int down_x = 0;
+    int down_y = 0;
   };
   std::vector<SpatialPanelState> spatial_panels_;
   bool spatial_enabled_ = false;

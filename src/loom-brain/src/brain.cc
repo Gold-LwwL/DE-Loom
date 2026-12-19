@@ -145,6 +145,27 @@ SubmitResult Brain::submit_request(const std::string& text,
       persist("brain.request.received", "request=" + text, correlation_id,
               causation_id);
 
+  interaction::Operation operation = parsed.operation;
+  operation.operation_id = "brain-op-" + std::to_string(wall_clock_ms()) + "-" +
+                           std::to_string(event_sequence_.fetch_add(1));
+  operation.idempotency_key = operation.operation_id;
+  const interaction::OperationResult validation = engine_->validate(operation);
+  const bool missing_handler =
+      validation.error.find("no handler") != std::string::npos;
+  if (!validation.success && !missing_handler) {
+    persist("brain.operation.denied",
+            "operation=" + operation.type + " error=" + validation.error,
+            correlation_id, request_event_id);
+    result.status = "denied";
+    result.detail = validation.error;
+    return result;
+  }
+  persist(missing_handler ? "brain.operation.unregistered"
+                          : "brain.operation.validated",
+          "operation=" + operation.type + " targets=" +
+              join_targets(operation.targets),
+          correlation_id, request_event_id);
+
   const auto decision = decision_.decide(parsed, text);
 
   if (decision.kind == DecisionKind::ProposeTask) {
@@ -154,6 +175,7 @@ SubmitResult Brain::submit_request(const std::string& text,
     task.description = parsed.line;
     task.parameters = "type=" + parsed.operation.type + ";targets=" +
                       join_targets(parsed.operation.targets);
+    task.execution = "object_lookup";
     task.priority = "normal";
     task.state = task::TaskState::Draft;
     const std::string task_created_event_id =
@@ -238,6 +260,7 @@ bool Brain::answer_question(const std::string& question_id,
     task.description = answer;
     task.parameters = "type=" + parsed.operation.type + ";targets=" +
                       join_targets(parsed.operation.targets);
+    task.execution = "object_lookup";
     task.priority = "normal";
     task.state = task::TaskState::Draft;
     const std::string task_created_event_id =
@@ -254,6 +277,14 @@ bool Brain::answer_question(const std::string& question_id,
     }
   }
   return false;
+}
+
+bool Brain::model_enabled() const {
+  return gateway_ != nullptr && gateway_->enabled();
+}
+
+std::string Brain::model_status() const {
+  return model_enabled() ? "enabled" : "disabled";
 }
 
 std::string Brain::consult(const std::string& query) {

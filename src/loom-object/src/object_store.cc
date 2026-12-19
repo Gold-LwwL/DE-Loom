@@ -57,7 +57,17 @@ constexpr const char* kSchemaObjects =
     "mode INTEGER NOT NULL DEFAULT 0,"
     "state TEXT NOT NULL DEFAULT 'ok',"
     "updated_at_ms INTEGER NOT NULL DEFAULT 0,"
-    "symlink_target TEXT NOT NULL DEFAULT ''";
+    "symlink_target TEXT NOT NULL DEFAULT '',"
+    "spatial_initialized INTEGER NOT NULL DEFAULT 0,"
+    "position_x REAL NOT NULL DEFAULT 0,"
+    "position_y REAL NOT NULL DEFAULT 0,"
+    "position_z REAL NOT NULL DEFAULT 0,"
+    "rotation_x REAL NOT NULL DEFAULT 0,"
+    "rotation_y REAL NOT NULL DEFAULT 0,"
+    "rotation_z REAL NOT NULL DEFAULT 0,"
+    "scale_x REAL NOT NULL DEFAULT 1,"
+    "scale_y REAL NOT NULL DEFAULT 1,"
+    "scale_z REAL NOT NULL DEFAULT 1";
 
 constexpr const char* kSchemaTags =
     "CREATE TABLE IF NOT EXISTS loom_tags ("
@@ -77,6 +87,15 @@ constexpr const char* kSchemaMembers =
     "object_id TEXT NOT NULL,"
     "origin TEXT NOT NULL DEFAULT 'manual',"
     "PRIMARY KEY(box_id, object_id)";
+
+constexpr const char* kSchemaRelations =
+    "CREATE TABLE IF NOT EXISTS loom_object_relations ("
+    "from_object_id TEXT NOT NULL,"
+    "to_object_id TEXT NOT NULL,"
+    "relation TEXT NOT NULL DEFAULT '',"
+    "origin TEXT NOT NULL DEFAULT '',"
+    "created_at_ms INTEGER NOT NULL DEFAULT 0,"
+    "PRIMARY KEY(from_object_id, to_object_id, relation)";
 
 constexpr const char* kSchemaNotes =
     "CREATE TABLE IF NOT EXISTS loom_scan_notes ("
@@ -237,7 +256,8 @@ bool ObjectStore::open(const std::string& path) {
   sqlite3_busy_timeout(new_db, 2000);
   const std::string schema =
       std::string(kSchemaObjects) + ");\n" + kSchemaTags + ");\n" +
-      kSchemaBoxes + ");\n" + kSchemaMembers + ");\n" + kSchemaNotes + ");";
+      kSchemaBoxes + ");\n" + kSchemaMembers + ");\n" +
+      kSchemaRelations + ");\n" + kSchemaNotes + ");";
   if (sqlite3_exec(new_db, schema.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
     std::fprintf(stderr, "loom-object: schema create failed: %s\n",
                  sqlite3_errmsg(new_db));
@@ -253,12 +273,32 @@ bool ObjectStore::open(const std::string& path) {
   {
     loom::platform::MigrationDefinition def;
     def.store_name = "ObjectStore";
-    def.target_version = 2;
+    def.target_version = 3;
     def.description =
-        "object store schema capability (objects/tags/boxes/members/notes)";
+        "object store schema capability (objects/tags/boxes/members/relations/spatial)";
     def.migrate_fn = [](loom::platform::MigrationContext& ctx) {
       loom::platform::ensure_column(ctx.db, "loom_objects", "notes",
                                     "TEXT NOT NULL DEFAULT ''");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "spatial_initialized",
+                                    "INTEGER NOT NULL DEFAULT 0");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "position_x",
+                                    "REAL NOT NULL DEFAULT 0");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "position_y",
+                                    "REAL NOT NULL DEFAULT 0");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "position_z",
+                                    "REAL NOT NULL DEFAULT 0");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "rotation_x",
+                                    "REAL NOT NULL DEFAULT 0");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "rotation_y",
+                                    "REAL NOT NULL DEFAULT 0");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "rotation_z",
+                                    "REAL NOT NULL DEFAULT 0");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "scale_x",
+                                    "REAL NOT NULL DEFAULT 1");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "scale_y",
+                                    "REAL NOT NULL DEFAULT 1");
+      loom::platform::ensure_column(ctx.db, "loom_objects", "scale_z",
+                                    "REAL NOT NULL DEFAULT 1");
       return true;
     };
     std::vector<loom::platform::MigrationDefinition*> defs;
@@ -342,8 +382,11 @@ void ObjectStore::apply_objects(std::vector<Object>& objects,
       sqlite3_stmt* ins = nullptr;
       const char* sql =
           "INSERT INTO loom_objects (object_id, type, source, path, dev, ino, "
-          "size, mtime_ms, mode, state, updated_at_ms, symlink_target) "
-          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);";
+          "size, mtime_ms, mode, state, updated_at_ms, symlink_target, "
+          "spatial_initialized, position_x, position_y, position_z, "
+          "rotation_x, rotation_y, rotation_z, scale_x, scale_y, scale_z) "
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, "
+          "?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22);";
       if (sqlite3_prepare_v2(db_, sql, -1, &ins, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(ins, 1, obj.object_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(ins, 2, static_cast<int>(obj.type));
@@ -357,6 +400,16 @@ void ObjectStore::apply_objects(std::vector<Object>& objects,
         sqlite3_bind_text(ins, 10, state_to_db(obj.state), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(ins, 11, now_ms());
         sqlite3_bind_text(ins, 12, obj.symlink_target.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(ins, 13, obj.spatial_initialized ? 1 : 0);
+        sqlite3_bind_double(ins, 14, obj.position[0]);
+        sqlite3_bind_double(ins, 15, obj.position[1]);
+        sqlite3_bind_double(ins, 16, obj.position[2]);
+        sqlite3_bind_double(ins, 17, obj.rotation[0]);
+        sqlite3_bind_double(ins, 18, obj.rotation[1]);
+        sqlite3_bind_double(ins, 19, obj.rotation[2]);
+        sqlite3_bind_double(ins, 20, obj.scale[0]);
+        sqlite3_bind_double(ins, 21, obj.scale[1]);
+        sqlite3_bind_double(ins, 22, obj.scale[2]);
         sqlite3_step(ins);
         sqlite3_finalize(ins);
       }
@@ -571,8 +624,9 @@ std::vector<Object> ObjectStore::load_all() const {
   sqlite3_stmt* stmt = nullptr;
   const char* sql =
       "SELECT object_id, type, source, path, dev, ino, size, mtime_ms, mode, "
-      "state, updated_at_ms, symlink_target FROM loom_objects "
-      "ORDER BY rowid;";
+      "state, updated_at_ms, symlink_target, spatial_initialized, "
+      "position_x, position_y, position_z, rotation_x, rotation_y, rotation_z, "
+      "scale_x, scale_y, scale_z FROM loom_objects ORDER BY rowid;";
   if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
     while (sqlite3_step(stmt) == SQLITE_ROW) {
       Object obj;
@@ -595,6 +649,16 @@ std::vector<Object> ObjectStore::load_all() const {
       obj.updated_at_ms = sqlite3_column_int64(stmt, 10);
       obj.symlink_target = reinterpret_cast<const char*>(
           sqlite3_column_text(stmt, 11));
+      obj.spatial_initialized = sqlite3_column_int(stmt, 12) != 0;
+      obj.position[0] = sqlite3_column_double(stmt, 13);
+      obj.position[1] = sqlite3_column_double(stmt, 14);
+      obj.position[2] = sqlite3_column_double(stmt, 15);
+      obj.rotation[0] = sqlite3_column_double(stmt, 16);
+      obj.rotation[1] = sqlite3_column_double(stmt, 17);
+      obj.rotation[2] = sqlite3_column_double(stmt, 18);
+      obj.scale[0] = sqlite3_column_double(stmt, 19);
+      obj.scale[1] = sqlite3_column_double(stmt, 20);
+      obj.scale[2] = sqlite3_column_double(stmt, 21);
       objects.push_back(std::move(obj));
     }
   }
@@ -604,14 +668,213 @@ std::vector<Object> ObjectStore::load_all() const {
 
 bool ObjectStore::get(const std::string& object_id, Object& out) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<Object> all = load_all();
-  for (const auto& o : all) {
-    if (o.object_id == object_id) {
-      out = o;
-      return true;
-    }
+  if (db_ == nullptr) {
+    return false;
   }
-  return false;
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT object_id, type, source, path, dev, ino, size, mtime_ms, mode, "
+      "state, updated_at_ms, symlink_target, spatial_initialized, "
+      "position_x, position_y, position_z, rotation_x, rotation_y, rotation_z, "
+      "scale_x, scale_y, scale_z FROM loom_objects WHERE object_id=?1;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, object_id.c_str(), -1, SQLITE_TRANSIENT);
+  bool found = false;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    Object obj;
+    obj.object_id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    type_from_id(sqlite3_column_int(stmt, 1), obj.type);
+    obj.source = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+    obj.path = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+    obj.identity.dev = sqlite3_column_int64(stmt, 4);
+    obj.identity.ino = sqlite3_column_int64(stmt, 5);
+    obj.size = sqlite3_column_int64(stmt, 6);
+    obj.mtime_ms = sqlite3_column_int64(stmt, 7);
+    obj.mode = sqlite3_column_int(stmt, 8);
+    ObjectState state = ObjectState::Ok;
+    db_state_to_enum(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 9)),
+                     state);
+    obj.state = state;
+    obj.updated_at_ms = sqlite3_column_int64(stmt, 10);
+    obj.symlink_target = reinterpret_cast<const char*>(
+        sqlite3_column_text(stmt, 11));
+    obj.spatial_initialized = sqlite3_column_int(stmt, 12) != 0;
+    obj.position[0] = sqlite3_column_double(stmt, 13);
+    obj.position[1] = sqlite3_column_double(stmt, 14);
+    obj.position[2] = sqlite3_column_double(stmt, 15);
+    obj.rotation[0] = sqlite3_column_double(stmt, 16);
+    obj.rotation[1] = sqlite3_column_double(stmt, 17);
+    obj.rotation[2] = sqlite3_column_double(stmt, 18);
+    obj.scale[0] = sqlite3_column_double(stmt, 19);
+    obj.scale[1] = sqlite3_column_double(stmt, 20);
+    obj.scale[2] = sqlite3_column_double(stmt, 21);
+    out = std::move(obj);
+    found = true;
+  }
+  sqlite3_finalize(stmt);
+  return found;
+}
+
+bool ObjectStore::set_spatial_transform(const std::string& object_id,
+                                       double x, double y, double z,
+                                       double rx, double ry, double rz,
+                                       double sx, double sy, double sz) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr) {
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "UPDATE loom_objects SET spatial_initialized=1, position_x=?1, "
+      "position_y=?2, position_z=?3, rotation_x=?4, rotation_y=?5, "
+      "rotation_z=?6, scale_x=?7, scale_y=?8, scale_z=?9, updated_at_ms=?10 "
+      "WHERE object_id=?11;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_double(stmt, 1, x);
+  sqlite3_bind_double(stmt, 2, y);
+  sqlite3_bind_double(stmt, 3, z);
+  sqlite3_bind_double(stmt, 4, rx);
+  sqlite3_bind_double(stmt, 5, ry);
+  sqlite3_bind_double(stmt, 6, rz);
+  sqlite3_bind_double(stmt, 7, sx);
+  sqlite3_bind_double(stmt, 8, sy);
+  sqlite3_bind_double(stmt, 9, sz);
+  sqlite3_bind_int64(stmt, 10, now_ms());
+  sqlite3_bind_text(stmt, 11, object_id.c_str(), -1, SQLITE_TRANSIENT);
+  const int rc = sqlite3_step(stmt);
+  const int changed = sqlite3_changes(db_);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE && changed == 1;
+}
+
+bool ObjectStore::get_spatial_transform(const std::string& object_id,
+                                       double& x, double& y, double& z,
+                                       double& rx, double& ry, double& rz,
+                                       double& sx, double& sy,
+                                       double& sz) const {
+  Object obj;
+  if (!get(object_id, obj) || !obj.spatial_initialized) {
+    return false;
+  }
+  x = obj.position[0];
+  y = obj.position[1];
+  z = obj.position[2];
+  rx = obj.rotation[0];
+  ry = obj.rotation[1];
+  rz = obj.rotation[2];
+  sx = obj.scale[0];
+  sy = obj.scale[1];
+  sz = obj.scale[2];
+  return true;
+}
+
+bool ObjectStore::add_relation(const std::string& from_object_id,
+                               const std::string& to_object_id,
+                               const std::string& relation,
+                               const std::string& origin) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr || from_object_id.empty() || to_object_id.empty()) {
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "INSERT OR REPLACE INTO loom_object_relations "
+      "(from_object_id, to_object_id, relation, origin, created_at_ms) "
+      "VALUES (?1, ?2, ?3, ?4, ?5);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, from_object_id.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, to_object_id.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 3, relation.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 4, origin.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 5, now_ms());
+  const int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE;
+}
+
+bool ObjectStore::remove_relation(const std::string& from_object_id,
+                                  const std::string& to_object_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (db_ == nullptr) {
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "DELETE FROM loom_object_relations WHERE from_object_id=?1 AND "
+      "to_object_id=?2;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, from_object_id.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, to_object_id.c_str(), -1, SQLITE_TRANSIENT);
+  const int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE;
+}
+
+std::vector<ObjectStore::ObjectRelation> ObjectStore::relations_of(
+    const std::string& object_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<ObjectRelation> relations;
+  if (db_ == nullptr) {
+    return relations;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT from_object_id, to_object_id, relation, origin, created_at_ms "
+      "FROM loom_object_relations WHERE from_object_id=?1 OR to_object_id=?1 "
+      "ORDER BY rowid;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return relations;
+  }
+  sqlite3_bind_text(stmt, 1, object_id.c_str(), -1, SQLITE_TRANSIENT);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    ObjectRelation relation;
+    relation.from_object_id = reinterpret_cast<const char*>(
+        sqlite3_column_text(stmt, 0));
+    relation.to_object_id = reinterpret_cast<const char*>(
+        sqlite3_column_text(stmt, 1));
+    relation.relation = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+    relation.origin = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+    relation.created_at_ms = sqlite3_column_int64(stmt, 4);
+    relations.push_back(std::move(relation));
+  }
+  sqlite3_finalize(stmt);
+  return relations;
+}
+
+std::vector<ObjectStore::ObjectRelation> ObjectStore::load_relations() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<ObjectRelation> relations;
+  if (db_ == nullptr) {
+    return relations;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT from_object_id, to_object_id, relation, origin, created_at_ms "
+      "FROM loom_object_relations ORDER BY rowid;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return relations;
+  }
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    ObjectRelation relation;
+    relation.from_object_id = reinterpret_cast<const char*>(
+        sqlite3_column_text(stmt, 0));
+    relation.to_object_id = reinterpret_cast<const char*>(
+        sqlite3_column_text(stmt, 1));
+    relation.relation = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+    relation.origin = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+    relation.created_at_ms = sqlite3_column_int64(stmt, 4);
+    relations.push_back(std::move(relation));
+  }
+  sqlite3_finalize(stmt);
+  return relations;
 }
 
 std::vector<ScanError> ObjectStore::load_notes() const {
@@ -659,6 +922,19 @@ bool ObjectStore::migrate(loom::platform::MigrationContext& ctx) {
   // ADR-004 capability increment: ensure the object schema fields exist. This
   // is idempotent and preserves existing rows.
   ensure_column(db_, "loom_objects", "notes", "TEXT NOT NULL DEFAULT ''");
+  ensure_column(db_, "loom_objects", "spatial_initialized",
+                "INTEGER NOT NULL DEFAULT 0");
+  ensure_column(db_, "loom_objects", "position_x", "REAL NOT NULL DEFAULT 0");
+  ensure_column(db_, "loom_objects", "position_y", "REAL NOT NULL DEFAULT 0");
+  ensure_column(db_, "loom_objects", "position_z", "REAL NOT NULL DEFAULT 0");
+  ensure_column(db_, "loom_objects", "rotation_x", "REAL NOT NULL DEFAULT 0");
+  ensure_column(db_, "loom_objects", "rotation_y", "REAL NOT NULL DEFAULT 0");
+  ensure_column(db_, "loom_objects", "rotation_z", "REAL NOT NULL DEFAULT 0");
+  ensure_column(db_, "loom_objects", "scale_x", "REAL NOT NULL DEFAULT 1");
+  ensure_column(db_, "loom_objects", "scale_y", "REAL NOT NULL DEFAULT 1");
+  ensure_column(db_, "loom_objects", "scale_z", "REAL NOT NULL DEFAULT 1");
+  const std::string relations_schema = std::string(kSchemaRelations) + ");";
+  sqlite3_exec(db_, relations_schema.c_str(), nullptr, nullptr, nullptr);
   return true;
 }
 

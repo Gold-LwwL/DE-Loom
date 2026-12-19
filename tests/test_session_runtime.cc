@@ -50,6 +50,9 @@ int main() {
     assert(session.scheduler() != nullptr);
     assert(session.events() != nullptr);
     assert(session.tasks() != nullptr);
+    assert(session.health().ok);
+    assert(session.health().state == "healthy");
+    assert(session.model_status() == "disabled");
 
     const auto proposal = session.brain()->submit_request(
         "open task t1", "corr-test", "caus-test");

@@ -371,6 +371,46 @@ bool TaskStore::transition_task(const std::string& task_id, TaskState from,
   return true;
 }
 
+bool TaskStore::record_execution(const std::string& task_id,
+                                 const std::string& worker_name,
+                                 const std::string& result,
+                                 const std::string& error, TaskState state,
+                                 const std::string& actor,
+                                 const std::string& event_id,
+                                 const std::string& correlation_id,
+                                 const std::string& causation_id) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (db_ == nullptr) {
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "UPDATE loom_tasks SET state=?1, execution=?2, result=?3, progress=?4, "
+      "updated_at_ms=?5 WHERE task_id=?6;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, to_string(state), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, worker_name.c_str(), -1, SQLITE_TRANSIENT);
+  const std::string payload = error.empty() ? result : error;
+  sqlite3_bind_text(stmt, 3, payload.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(stmt, 4, state == TaskState::Completed ? 100 : 0);
+  sqlite3_bind_int64(stmt, 5, now_ms());
+  sqlite3_bind_text(stmt, 6, task_id.c_str(), -1, SQLITE_TRANSIENT);
+  const int rc = sqlite3_step(stmt);
+  const int changed = sqlite3_changes(db_);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE || changed != 1) {
+    return false;
+  }
+  lock.unlock();
+  emit_event("task.execution_recorded",
+             "task_id=" + task_id + " worker=" + worker_name +
+                 " state=" + to_string(state) + " actor=" + actor,
+             event_id, correlation_id, causation_id);
+  return true;
+}
+
 bool TaskStore::append_checkpoint(const TaskCheckpoint& checkpoint) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (db_ == nullptr || checkpoint.task_id.empty() ||

@@ -63,6 +63,9 @@ class Brain {
   // Returns the model response body, or "" when unavailable/disabled.
   std::string consult(const std::string& query);
 
+  bool model_enabled() const;
+  std::string model_status() const;
+
   PatrolResult patrol();
 
   // Recovery report after loading persisted state (restart reconciliation).

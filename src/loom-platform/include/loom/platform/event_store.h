@@ -36,6 +36,10 @@ class EventStore : public SchemaStore {
   // Loads the most recent n events (for recovery / patrol); returns count.
   int load_events(int n, std::vector<EventEnvelope>& out) const;
 
+  // Loads events whose payload/correlation/causation contains the given id.
+  int load_events_matching(const std::string& id,
+                           std::vector<EventEnvelope>& out) const;
+
   // ADR-004: schema migration hooks (capability increment only).
   const char* store_name() const { return "EventStore"; }
   int64_t schema_version() const { return 2; }

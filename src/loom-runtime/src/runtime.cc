@@ -118,13 +118,16 @@ bool ApplicationRuntime::close_modules_reverse() {
   for (const auto& entry : order) {
     CloseResult close_result = entry.first->Close(*this);
     if (!close_result.ok) {
+      all_ok = false;
+      snapshot_.modules[entry.second] = RuntimeHealth{
+          false, "", close_result.detail, "failed"};
       emit(RuntimeModuleEvent{
           "runtime.module.close_failed", entry.second, close_result.detail, 0,
           RuntimeError{RuntimeError::Kind::CloseFailed, "", close_result.detail},
           true});
       continue;  // isolated: continue closing remaining modules
     }
-    snapshot_.modules[entry.second] = RuntimeHealth{true, "", ""};
+    snapshot_.modules[entry.second] = RuntimeHealth{true, "", "", "stopped"};
   }
   return all_ok;
 }
@@ -141,10 +144,11 @@ void ApplicationRuntime::emit(const RuntimeModuleEvent& event) {
   snapshot_.subscriptions.insert(emitted.module);
   if (emitted.has_error) {
     snapshot_.last_error = emitted.detail;
-    snapshot_.modules[emitted.module] = RuntimeHealth{false, "", emitted.error.message};
+    snapshot_.modules[emitted.module] = RuntimeHealth{
+        false, "", emitted.error.message, "failed"};
   } else {
     snapshot_.last_error.clear();
-    snapshot_.modules[emitted.module] = RuntimeHealth{true, "", ""};
+    snapshot_.modules[emitted.module] = RuntimeHealth{true, "", "", "healthy"};
   }
   loom::platform::EventEnvelope envelope;
   envelope.event_id = "runtime." + emitted.type;

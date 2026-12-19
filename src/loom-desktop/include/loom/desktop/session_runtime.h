@@ -39,6 +39,8 @@ class SessionRuntime {
   loom::brain::StateCollector* collector() const;
   loom::runtime::ApplicationRuntime& runtime();
   loom::runtime::RuntimeStateSnapshot state() const;
+  loom::runtime::RuntimeHealth health() const;
+  std::string model_status() const;
 
  private:
   struct Impl;

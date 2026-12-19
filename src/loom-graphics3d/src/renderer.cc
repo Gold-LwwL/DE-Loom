@@ -714,11 +714,10 @@ void SpatialRenderer::draw_connections(const Scene& scene) {
     const ObjectSpec* from = nullptr;
     const ObjectSpec* to = nullptr;
     for (const auto& node : scene.nodes()) {
-      const int id = std::atoi(node.spec.id.c_str());
-      if (id == connection.first) {
+      if (node.spec.id == connection.from) {
         from = &node.spec;
       }
-      if (id == connection.second) {
+      if (node.spec.id == connection.to) {
         to = &node.spec;
       }
     }

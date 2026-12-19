@@ -7,6 +7,7 @@
 #include <string>
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 int main() {
   using loom::platform::EventEnvelope;
@@ -15,6 +16,7 @@ int main() {
 
   const char* db_path = "/tmp/loom-p0-test/events.db";
   ::mkdir("/tmp/loom-p0-test", 0755);
+  ::unlink(db_path);
 
   EventStore store;
   assert(store.open(db_path));
@@ -52,6 +54,13 @@ int main() {
   assert(loaded[0].observed_at_ms == 555);
   assert(loaded[0].correlation_id == "corr-1");
   assert(loaded[0].causation_id == "caus-1");
+
+  e.event_id = "evt-2";
+  e.payload = "object:abc";
+  assert(store.add_event(e));
+  std::vector<EventEnvelope> matched;
+  assert(store.load_events_matching("abc", matched) == 1);
+  assert(matched[0].event_id == "evt-2");
 
   store.close();
   std::printf("event_store_test OK\n");

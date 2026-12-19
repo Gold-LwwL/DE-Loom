@@ -2,6 +2,7 @@
 
 #include <future>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -49,6 +50,16 @@ class Scheduler {
 
   // Registers an execution (task must exist; worker must be non-null).
   bool submit(ExecutionRequest request, std::unique_ptr<Worker> worker);
+
+  // Worker selection is part of scheduling: the factory receives the task and
+  // request and returns the worker responsible for that business operation.
+  using WorkerFactory =
+      std::function<std::unique_ptr<Worker>(const ExecutionRequest&,
+                                            const task::Task&)>;
+  void set_worker_factory(WorkerFactory factory);
+
+  // Submits an approved task using the registered worker factory.
+  bool submit(ExecutionRequest request);
 
   struct RunReport {
     int completed = 0;
@@ -105,6 +116,7 @@ class Scheduler {
 
   task::TaskStore& tasks_;
   loom::platform::EventStore* events_ = nullptr;
+  WorkerFactory worker_factory_;
   WorkerPool pool_;
   mutable std::mutex mutex_;
   mutable std::mutex event_mutex_;

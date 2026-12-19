@@ -34,8 +34,8 @@ class StubModule : public loom::runtime::RunnableModule {
 
   loom::runtime::CloseResult Close(loom::runtime::ApplicationRuntime&) override {
     if (g_close_order) g_close_order->push_back(name_);
-    ok_ = true;
-    return {true, "", ""};
+    ok_ = name_ != "closefail";
+    return {ok_, "", ok_ ? "" : "close failed"};
   }
 
   loom::runtime::RuntimeHealth Health() override {
@@ -149,6 +149,17 @@ int main() {
     assert(runtime4.health_ok() == true);
   }
   assert(runtime4.stop() == true);
+
+  // --- Test 5: close failures are accumulated and do not stop other closes ---
+  g_close_order->clear();
+  cfg.module_registrars.clear();
+  cfg.module_registrars.push_back(keep("A"));
+  cfg.module_registrars.push_back(keep("closefail"));
+  loom::runtime::ApplicationRuntime runtime5(cfg);
+  assert(runtime5.start() == true);
+  assert(runtime5.stop() == false);
+  assert(g_close_order->size() == 2);
+  assert(g_close_order->back() == "A");
 
   std::printf("runtime_test OK\n");
   return 0;

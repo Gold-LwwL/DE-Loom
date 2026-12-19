@@ -10,4 +10,5 @@ tools/loom_http_desktop.py
 *.a
 Testing/
 /TASK.md
+/TASK1.md
 /loom-inventory.sh

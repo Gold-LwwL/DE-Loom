@@ -28,6 +28,8 @@ struct RuntimeHealth {
   bool ok = false;
   std::string detail;
   std::string error;
+  // healthy | degraded | failed | stopped
+  std::string state = "stopped";
 };
 
 struct InitResult {

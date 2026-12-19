@@ -5,6 +5,7 @@
 #include "loom/object/object_store.h"
 #include "loom/object/scanner.h"
 
+#include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -178,6 +179,22 @@ int run() {
     return fail("rule-based box membership");
   }
   std::printf("test_object: rule-based box PASS\n");
+
+  // Persisted spatial transform and relations.
+  assert(store.set_spatial_transform(a_id, 1.5, 2.5, 3.5, 0.1, 0.2, 0.3,
+                                     1.1, 1.2, 1.3));
+  double x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 0, sy = 0, sz = 0;
+  assert(store.get_spatial_transform(a_id, x, y, z, rx, ry, rz, sx, sy, sz));
+  assert(x == 1.5 && y == 2.5 && z == 3.5 && sx == 1.1);
+  std::string b_id;
+  for (const auto& obj : store.load_all()) {
+    if (obj.path.find("/b.sh") != std::string::npos) b_id = obj.object_id;
+  }
+  assert(!b_id.empty());
+  assert(store.add_relation(a_id, b_id, "spatial", "test"));
+  const auto relations = store.relations_of(a_id);
+  assert(relations.size() == 1 && relations[0].to_object_id == b_id);
+  std::printf("test_object: spatial+relations PASS\n");
 
   std::printf("test_object: overall PASS\n");
   return 0;

@@ -41,6 +41,18 @@ void Scene::set_node_position(int id, double x, double y, double z) {
   it->spec.position[2] = z;
 }
 
+void Scene::set_node_position_by_id(const std::string& id, double x, double y,
+                                    double z) {
+  for (auto& node : nodes_) {
+    if (node.spec.id == id) {
+      node.spec.position[0] = x;
+      node.spec.position[1] = y;
+      node.spec.position[2] = z;
+      return;
+    }
+  }
+}
+
 void Scene::set_node_rotation(int id, double r_x, double r_y, double r_z) {
   auto it = std::find_if(nodes_.begin(), nodes_.end(),
                          [id](const Node& n) { return n.spec.id == std::to_string(id); });
@@ -81,20 +93,28 @@ bool Scene::select_node(int id, bool selected) {
 }
 
 void Scene::set_connection(int from, int to) {
+  set_connection(std::to_string(from), std::to_string(to));
+}
+
+void Scene::set_connection(const std::string& from, const std::string& to) {
   auto it = std::find_if(connections_.begin(), connections_.end(),
-                         [from, to](const std::pair<int, int>& c) {
-                           return (c.first == from && c.second == to) ||
-                                  (c.first == to && c.second == from);
+                         [&from, &to](const Connection& c) {
+                           return (c.from == from && c.to == to) ||
+                                  (c.from == to && c.to == from);
                          });
   if (it == connections_.end()) {
-    connections_.emplace_back(from, to);
+    connections_.push_back(Connection{from, to});
   }
 }
 
 bool Scene::has_connection(int from, int to) const {
+  return has_connection(std::to_string(from), std::to_string(to));
+}
+
+bool Scene::has_connection(const std::string& from, const std::string& to) const {
   for (const auto& c : connections_) {
-    if ((c.first == from && c.second == to) ||
-        (c.first == to && c.second == from)) {
+    if ((c.from == from && c.to == to) ||
+        (c.from == to && c.to == from)) {
       return true;
     }
   }
@@ -113,7 +133,7 @@ double Scene::bounds_max_x() const { return bounds_max_x_; }
 double Scene::bounds_min_y() const { return bounds_min_y_; }
 double Scene::bounds_max_y() const { return bounds_max_y_; }
 
-const std::vector<std::pair<int, int>>& Scene::connections() const {
+const std::vector<Scene::Connection>& Scene::connections() const {
   return connections_;
 }
 

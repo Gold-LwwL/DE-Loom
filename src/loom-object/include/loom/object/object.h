@@ -66,6 +66,12 @@ struct Object {
   ObjectState state = ObjectState::Ok;
   std::vector<std::string> tags;
   int64_t updated_at_ms = 0;
+
+  // Spatial expression is persisted separately from filesystem identity.
+  bool spatial_initialized = false;
+  double position[3] = {0.0, 0.0, 0.0};
+  double rotation[3] = {0.0, 0.0, 0.0};
+  double scale[3] = {1.0, 1.0, 1.0};
 };
 
 // A scan/diagnostic problem, visible to the user (docs/07: scan errors must

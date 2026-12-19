@@ -91,6 +91,37 @@ bool Scheduler::submit(ExecutionRequest request, std::unique_ptr<Worker> worker)
   return true;
 }
 
+void Scheduler::set_worker_factory(WorkerFactory factory) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  worker_factory_ = std::move(factory);
+}
+
+bool Scheduler::submit(ExecutionRequest request) {
+  task::Task existing;
+  if (!tasks_.load_task(request.task_id, existing)) {
+    return false;
+  }
+  if (existing.state != task::TaskState::Approved) {
+    return false;
+  }
+  WorkerFactory factory;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    factory = worker_factory_;
+  }
+  if (!factory) {
+    return false;
+  }
+  std::unique_ptr<Worker> worker = factory(request, existing);
+  if (worker == nullptr) {
+    return false;
+  }
+  if (request.worker_name.empty()) {
+    request.worker_name = worker->name();
+  }
+  return submit(std::move(request), std::move(worker));
+}
+
 void Scheduler::apply_result(Entry& entry) {
   entry.finished_at_ms = now_ms();
   {
@@ -133,6 +164,13 @@ void Scheduler::apply_result(Entry& entry) {
                    entry.result.error,
                entry.request.correlation_id, entry.request.causation_id);
   }
+  const std::string execution_event =
+      "task-exec-" + entry.request.task_id + "-" + std::to_string(now_ms());
+  tasks_.record_execution(entry.request.task_id, entry.request.worker_name,
+                          entry.result.output, entry.result.error, entry.state,
+                          "scheduler", execution_event,
+                          entry.request.correlation_id,
+                          entry.request.causation_id);
 }
 
 Scheduler::RunReport Scheduler::run_until_idle() {

@@ -70,6 +70,17 @@ class OperationEngine {
 
   void register_operation(const OperationHandler& handler);
 
+  // Permission policy is evaluated before any handler runs. Returning false
+  // denies the operation and records it through the event sink (if set).
+  using PermissionChecker = std::function<bool(const Operation&)>;
+  using EventSink = std::function<void(const Operation&, const OperationResult&)>;
+  void set_permission_checker(PermissionChecker checker);
+  void set_event_sink(EventSink sink);
+
+  // Validates handler registration and permission without executing the
+  // operation. Used by Brain to turn a request into a structured proposal.
+  OperationResult validate(const Operation& op);
+
   // Executes an operation. Returns an OperationResult; denied when no handler
   // exists or the operation was already executed (idempotency key).
   OperationResult execute(const Operation& op);
@@ -77,8 +88,13 @@ class OperationEngine {
   bool has_handler(const std::string& operation_type) const;
 
  private:
+  bool permitted(const Operation& op) const;
+  void emit(const Operation& op, const OperationResult& result);
+
   std::map<std::string, OperationHandler> handlers_;
   std::map<std::string, std::string> idempotency_store_;
+  PermissionChecker permission_checker_;
+  EventSink event_sink_;
   mutable std::mutex mutex_;
 };
 

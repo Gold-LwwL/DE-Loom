@@ -37,6 +37,7 @@
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <sstream>
 #include <thread>
@@ -127,6 +128,87 @@ graphics3d::ObjectSpec make_spatial_node(const std::string& id, int color,
   spec.visible = true;
   return spec;
 }
+
+class ObjectLookupWorker final : public loom::schedule::Worker {
+ public:
+  ObjectLookupWorker(loom::object::ObjectStore* objects,
+                     loom::task::TaskStore* tasks,
+                     const loom::task::Task& task)
+      : objects_(objects), tasks_(tasks), task_(task) {}
+
+  std::string name() const override { return "object_lookup"; }
+
+  loom::schedule::WorkerResult execute(
+      loom::schedule::WorkerContext& context) override {
+    if (context.cancelled.load()) {
+      return {false, "", "cancelled", false};
+    }
+    if (context.report_progress) context.report_progress(20);
+    if (context.checkpoint) context.checkpoint("resolving task targets");
+
+    std::vector<std::string> targets;
+    const std::string prefix = "targets=";
+    const std::size_t pos = task_.parameters.find(prefix);
+    if (pos != std::string::npos) {
+      std::string rest = task_.parameters.substr(pos + prefix.size());
+      const std::size_t end = rest.find(';');
+      if (end != std::string::npos) rest = rest.substr(0, end);
+      std::size_t start = 0;
+      while (start <= rest.size()) {
+        const std::size_t sep = rest.find(';', start);
+        const std::string target =
+            rest.substr(start, sep == std::string::npos ? std::string::npos
+                                                        : sep - start);
+        if (!target.empty()) targets.push_back(target);
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+      }
+    }
+
+    if (context.cancelled.load()) {
+      return {false, "", "cancelled", false};
+    }
+    if (context.report_progress) context.report_progress(55);
+
+    for (const std::string& target : targets) {
+      if (objects_ != nullptr) {
+        const std::vector<std::string> matches = objects_->search(target);
+        if (!matches.empty()) {
+          loom::object::Object object;
+          if (objects_->get(matches.front(), object)) {
+            if (context.report_progress) context.report_progress(100);
+            return {true, "object_id=" + object.object_id +
+                              " path=" + object.path, "", false};
+          }
+        }
+      }
+      if (tasks_ != nullptr) {
+        loom::task::Task found;
+        if (tasks_->load_task(target, found)) {
+          if (context.report_progress) context.report_progress(100);
+          return {true, "task_id=" + found.task_id + " state=" +
+                            loom::task::to_string(found.state), "", false};
+        }
+      }
+    }
+
+    if (context.cancelled.load()) {
+      return {false, "", "cancelled", false};
+    }
+    if (context.report_progress) context.report_progress(100);
+    const std::size_t object_count =
+        objects_ != nullptr ? objects_->load_all().size() : 0;
+    return {true, "no target resolved; objects=" +
+                      std::to_string(object_count), "", false};
+  }
+
+  bool cancel() override { return true; }
+
+ private:
+  loom::object::ObjectStore* objects_ = nullptr;
+  loom::task::TaskStore* tasks_ = nullptr;
+  loom::task::Task task_;
+};
 
 constexpr int kSpatialPanelCount = 5;
 constexpr int kHeaderIndex = 0;
@@ -756,25 +838,21 @@ void LoomDesktop::update_panel_scene(int index, double time_seconds) {
     return;
   }
   const double speed = kPanelCameras[index].speed;
-  const bool animate = speed > 0.0;
+  const bool animate = index == kHeaderIndex && speed > 0.0;
   // ADR-0008: the timeline scene is rebuilt from event data; its nodes must
-  // not be animated here. Only the camera framing is refreshed below.
-  if (index != kTimelineIndex) {
+  // not be animated here. Only the header keeps a subtle status animation.
+  if (animate) {
     for (size_t node_index = 0; node_index < panel.scene.nodes().size();
          ++node_index) {
       const std::string id = panel.scene.nodes()[node_index].spec.id;
       const int numeric_id = std::atoi(id.c_str());
-      if (animate) {
-        panel.scene.set_node_rotation(
-            numeric_id, 0.0,
-            time_seconds * (0.4 + speed) + numeric_id * 0.35, 0.0);
-      }
-      if (index == 0 && animate) {
-        panel.scene.set_node_position(
-            numeric_id, panel.scene.nodes()[node_index].spec.position[0],
-            0.32 + 0.10 * std::sin(time_seconds * 2.0 + numeric_id),
-            panel.scene.nodes()[node_index].spec.position[2]);
-      }
+      panel.scene.set_node_rotation(
+          numeric_id, 0.0,
+          time_seconds * (0.4 + speed) + numeric_id * 0.35, 0.0);
+      panel.scene.set_node_position(
+          numeric_id, panel.scene.nodes()[node_index].spec.position[0],
+          0.32 + 0.10 * std::sin(time_seconds * 2.0 + numeric_id),
+          panel.scene.nodes()[node_index].spec.position[2]);
     }
   }
   XWindowAttributes attrs;
@@ -791,7 +869,9 @@ void LoomDesktop::update_panel_scene(int index, double time_seconds) {
       2.0 * std::atan(std::tan(half_angle) / aspect) * 180.0 /
       static_cast<double>(M_PI);
   panel.camera.set_fov_deg(static_cast<float>(vertical_fov));
-  place_camera(panel.camera, kPanelCameras[index], time_seconds);
+  if (!panel.camera_user_controlled) {
+    place_camera(panel.camera, kPanelCameras[index], time_seconds);
+  }
 }
 
 void LoomDesktop::init_spatial_panels() {
@@ -814,6 +894,8 @@ void LoomDesktop::init_spatial_panels() {
     panel.region_index = index;
     panel.renderer = std::make_unique<graphics3d::SpatialRenderer>();
     build_panel_scene(index, panel.scene, panel.camera);
+    panel.camera_theta_x = kPanelCameras[index].pitch;
+    panel.camera_theta_y = kPanelCameras[index].yaw;
     const std::string label = panel_label(index);
     std::vector<uint8_t> label_rgba;
     int label_w = 0;
@@ -1421,35 +1503,159 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
     return;
   }
   if (panel_index != kTimelineIndex) {
-    if (event.type != ButtonRelease || event.xbutton.button != Button1) {
-      return;
-    }
     XWindowAttributes attrs = {};
     if (XGetWindowAttributes(display_.display(), event.xany.window, &attrs) == 0 ||
         attrs.width <= 0 || attrs.height <= 0) {
       return;
     }
-    const float ndc_x =
-        2.0f * static_cast<float>(event.xbutton.x) / attrs.width - 1.0f;
-    const float ndc_y =
-        1.0f - 2.0f * static_cast<float>(event.xbutton.y) / attrs.height;
-    std::string picked_id;
-    if (!panel.renderer->pick_node_in(panel.camera, panel.scene, ndc_x, ndc_y,
-                                      picked_id) ||
-        picked_id.empty() || picked_id == "app" || picked_id == "sel") {
+    auto pick = [&](int x, int y) -> std::string {
+      const float ndc_x = 2.0f * static_cast<float>(x) / attrs.width - 1.0f;
+      const float ndc_y = 1.0f - 2.0f * static_cast<float>(y) / attrs.height;
+      std::string picked;
+      if (!panel.renderer->pick_node_in(panel.camera, panel.scene, ndc_x, ndc_y,
+                                        picked) ||
+          picked.empty() || picked == "app" || picked == "sel") {
+        return std::string();
+      }
+      return picked;
+    };
+    auto emit_camera = [&](const char* type, int dx, int dy,
+                           const char* factor = "") {
+      if (operations_ == nullptr) return;
+      loom::interaction::Operation op;
+      op.type = type;
+      op.origin = loom::interaction::OperationOrigin::Mouse;
+      op.operation_id = std::string(type) + "-" +
+                        std::to_string(++event_counter_);
+      op.idempotency_key = op.operation_id;
+      op.params.at("panel") = std::to_string(panel_index);
+      op.params.at("dx") = std::to_string(dx);
+      op.params.at("dy") = std::to_string(dy);
+      if (factor != nullptr && factor[0] != '\0') {
+        op.params["factor"] = factor;
+      }
+      operations_->execute(op);
+    };
+
+    if (event.type == ButtonPress) {
+      if (event.xbutton.button == Button4 ||
+          event.xbutton.button == Button5) {
+        emit_camera("camera_zoom", 0, 0,
+                    event.xbutton.button == Button4 ? "0.8" : "1.25");
+        return;
+      }
+      const std::string picked = pick(event.xbutton.x, event.xbutton.y);
+      if (event.xbutton.button == Button3 &&
+          (event.xbutton.state & ShiftMask) && !picked.empty() &&
+          !selected_object_id_.empty() && picked != selected_object_id_ &&
+          operations_ != nullptr) {
+        loom::interaction::Operation op;
+        op.type = "link_objects";
+        op.origin = loom::interaction::OperationOrigin::Mouse;
+        op.operation_id = "link-objects-" + std::to_string(++event_counter_);
+        op.idempotency_key = op.operation_id;
+        op.params["from"] = selected_object_id_;
+        op.params["to"] = picked;
+        op.params["relation"] = "spatial";
+        operations_->execute(op);
+        return;
+      }
+      if (event.xbutton.button == Button1 && !picked.empty()) {
+        panel.dragging_object = true;
+        panel.moved = false;
+        panel.drag_object_id = picked;
+        panel.down_x = event.xbutton.x;
+        panel.down_y = event.xbutton.y;
+        panel.drag_last_x = event.xbutton.x;
+        panel.drag_last_y = event.xbutton.y;
+      } else if (event.xbutton.button == Button1 ||
+                 event.xbutton.button == Button3) {
+        panel.dragging_camera = true;
+        panel.moved = false;
+        panel.down_x = event.xbutton.x;
+        panel.down_y = event.xbutton.y;
+        panel.drag_last_x = event.xbutton.x;
+        panel.drag_last_y = event.xbutton.y;
+      } else if (event.xbutton.button == Button2) {
+        panel.panning_camera = true;
+        panel.moved = false;
+        panel.down_x = event.xbutton.x;
+        panel.down_y = event.xbutton.y;
+        panel.drag_last_x = event.xbutton.x;
+        panel.drag_last_y = event.xbutton.y;
+      }
       return;
     }
-    if (operations_ == nullptr) {
+
+    if (event.type == MotionNotify) {
+      const int dx = event.xmotion.x - panel.drag_last_x;
+      const int dy = event.xmotion.y - panel.drag_last_y;
+      if (std::abs(event.xmotion.x - panel.down_x) > 3 ||
+          std::abs(event.xmotion.y - panel.down_y) > 3) {
+        panel.moved = true;
+      }
+      if (panel.dragging_object) {
+        const loom::graphics3d::ObjectSpec* spec = nullptr;
+        for (const auto& node : panel.scene.nodes()) {
+          if (node.spec.id == panel.drag_object_id) {
+            spec = &node.spec;
+            break;
+          }
+        }
+        if (spec != nullptr) {
+          panel.scene.set_node_position_by_id(
+              panel.drag_object_id, spec->position[0] + dx * 0.01,
+              spec->position[1] - dy * 0.01, spec->position[2]);
+        }
+      } else if (panel.dragging_camera) {
+        emit_camera("camera_orbit", dx, dy);
+      } else if (panel.panning_camera) {
+        emit_camera("camera_pan", dx, dy);
+      }
+      panel.drag_last_x = event.xmotion.x;
+      panel.drag_last_y = event.xmotion.y;
       return;
     }
-    loom::interaction::Operation op;
-    op.type = "select_object";
-    op.origin = loom::interaction::OperationOrigin::Mouse;
-    op.operation_id =
-        "select-object-" + std::to_string(++event_counter_);
-    op.idempotency_key = op.operation_id;
-    op.params["object_id"] = picked_id;
-    operations_->execute(op);
+
+    if (event.type == ButtonRelease &&
+        (event.xbutton.button == Button1 ||
+         event.xbutton.button == Button2 ||
+         event.xbutton.button == Button3)) {
+      if (panel.dragging_object && operations_ != nullptr) {
+        const loom::graphics3d::ObjectSpec* spec = nullptr;
+        for (const auto& node : panel.scene.nodes()) {
+          if (node.spec.id == panel.drag_object_id) {
+            spec = &node.spec;
+            break;
+          }
+        }
+        if (panel.moved && spec != nullptr) {
+          loom::interaction::Operation op;
+          op.type = "move_object";
+          op.origin = loom::interaction::OperationOrigin::DragDrop;
+          op.operation_id = "move-object-" + std::to_string(++event_counter_);
+          op.idempotency_key = op.operation_id;
+          op.params["object_id"] = panel.drag_object_id;
+          op.params.at("x") = std::to_string(spec->position[0]);
+          op.params.at("y") = std::to_string(spec->position[1]);
+          op.params.at("z") = std::to_string(spec->position[2]);
+          operations_->execute(op);
+        } else if (!panel.moved) {
+          loom::interaction::Operation op;
+          op.type = "select_object";
+          op.origin = loom::interaction::OperationOrigin::Mouse;
+          op.operation_id = "select-object-" + std::to_string(++event_counter_);
+          op.idempotency_key = op.operation_id;
+          op.params["object_id"] = panel.drag_object_id;
+          operations_->execute(op);
+        }
+      }
+      panel.dragging_object = false;
+      panel.dragging_camera = false;
+      panel.panning_camera = false;
+      panel.drag_object_id.clear();
+      return;
+    }
     return;
   }
 
@@ -1502,7 +1708,6 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
       timeline_.dragging) {
     timeline_.dragging = false;
     if (!timeline_.moved && have_attrs) {
-      // Hit-test against the 2D marker geometry used by the surface.
       const double hit_x0 = 6.0 + 68.0;
       const double hit_x1 = std::max(1, attrs.width) - 6.0;
       const double hit_y0 = 6.0 + 30.0;
@@ -1622,26 +1827,42 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
   if (operations_ == nullptr) {
     return;
   }
-  auto register_handler = [this](const char* type,
-                                 std::function<void()> action) {
+
+  operations_->set_permission_checker([](const loom::interaction::Operation& op) {
+    return op.permission_scope == loom::interaction::PermissionScope::ReadOnly ||
+           op.permission_scope ==
+               loom::interaction::PermissionScope::LocalReversible;
+  });
+  operations_->set_event_sink(
+      [this](const loom::interaction::Operation& op,
+             const loom::interaction::OperationResult& result) {
+        record_event("operation." + result.status,
+                     "type=" + op.type + " id=" + op.operation_id +
+                         " origin=" + loom::interaction::to_string(op.origin) +
+                         " error=" + result.error);
+      });
+
+  auto register_command = [this](const char* type) {
     loom::interaction::OperationHandler handler;
     handler.operation_type = type;
-    handler.action = [action](const loom::interaction::Operation& op) {
-      action();
-      return loom::interaction::OperationResult::accepted(op, "ok");
+    handler.action = [this](const loom::interaction::Operation& op) {
+      const auto raw = op.params.find("raw");
+      if (raw != op.params.end()) {
+        run_desktop_command(raw->second);
+      }
+      return loom::interaction::OperationResult::accepted(op, "desktop command");
     };
     operations_->register_operation(handler);
   };
-  loom::interaction::OperationHandler command_handler;
-  command_handler.operation_type = "desktop_command";
-  command_handler.action = [this](const loom::interaction::Operation& op) {
-    const auto raw = op.params.find("raw");
-    if (raw != op.params.end()) {
-      run_desktop_command(raw->second);
-    }
-    return loom::interaction::OperationResult::accepted(op, "desktop command");
-  };
-  operations_->register_operation(command_handler);
+  for (const char* verb : {"help", "reload", "style", "theme", "speed", "scan",
+                           "status", "objects", "search", "select", "tasks",
+                           "task", "request", "questions", "answer", "approve",
+                           "cancel", "run", "events", "history", "close", "quit",
+                           "app", "apps", "boxes", "box", "layout", "central",
+                           "dock", "font", "color", "desktop_command"}) {
+    register_command(verb);
+  }
+
   loom::interaction::OperationHandler select_object_handler;
   select_object_handler.operation_type = "select_object";
   select_object_handler.action = [this](const loom::interaction::Operation& op) {
@@ -1655,26 +1876,93 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     return loom::interaction::OperationResult::accepted(op, "object selected");
   };
   operations_->register_operation(select_object_handler);
-  register_handler("help", [this]() { enter_command_mode(); });
-  register_handler("next_object", [this]() { select_relative_object(1); });
-  register_handler("prev_object", [this]() { select_relative_object(-1); });
-  register_handler("toggle_replay", [this]() {
-    if (!timeline_.initialized) {
-      return;
+
+  loom::interaction::OperationHandler move_handler;
+  move_handler.operation_type = "move_object";
+  move_handler.action = [this](const loom::interaction::Operation& op) {
+    const auto id = op.params.find("object_id");
+    if (id == op.params.end() || object_store_ == nullptr) {
+      return loom::interaction::OperationResult::denied("missing object_id");
     }
-    timeline_.replay = !timeline_.replay;
-    if (timeline_.replay) {
-      timeline_.replay_cursor_ms = static_cast<double>(
-          timeline_.center_ms - timeline_.window_ms / 2);
+    const double x = std::atof(op.params.at("x").c_str());
+    const double y = std::atof(op.params.at("y").c_str());
+    const double z = std::atof(op.params.at("z").c_str());
+    if (!object_store_->set_spatial_transform(id->second, x, y, z, 0.0, 0.0,
+                                              0.0, 1.0, 1.0, 1.0)) {
+      return loom::interaction::OperationResult::denied("object not found");
     }
-    refresh_timeline_panel(true);
-  });
-  register_handler("refresh", [this]() { rescan_workspace(); });
-  register_handler("close_app", [this]() {
-    close_embedded_applications();
-    save_profile();
-    record_event("desktop.app", "close");
-  });
+    reload_content();
+    return loom::interaction::OperationResult::accepted(op, "object moved");
+  };
+  operations_->register_operation(move_handler);
+
+  loom::interaction::OperationHandler link_handler;
+  link_handler.operation_type = "link_objects";
+  link_handler.action = [this](const loom::interaction::Operation& op) {
+    const auto from = op.params.find("from");
+    const auto to = op.params.find("to");
+    if (from == op.params.end() || to == op.params.end() ||
+        object_store_ == nullptr) {
+      return loom::interaction::OperationResult::denied("missing relation ends");
+    }
+    const auto relation = op.params.find("relation");
+    const std::string kind = relation == op.params.end() ? "spatial"
+                                                         : relation->second;
+    if (!object_store_->add_relation(from->second, to->second, kind, "desktop")) {
+      return loom::interaction::OperationResult::denied("relation failed");
+    }
+    reload_content();
+    return loom::interaction::OperationResult::accepted(op, "relation linked");
+  };
+  operations_->register_operation(link_handler);
+
+  loom::interaction::OperationHandler camera_orbit_handler;
+  camera_orbit_handler.operation_type = "camera_orbit";
+  camera_orbit_handler.action = [this](const loom::interaction::Operation& op) {
+    const int index = std::atoi(op.params.at("panel").c_str());
+    if (index < 0 || index >= static_cast<int>(spatial_panels_.size())) {
+      return loom::interaction::OperationResult::denied("invalid panel");
+    }
+    SpatialPanelState& panel = spatial_panels_[index];
+    panel.camera_theta_x += std::atof(op.params.at("dy").c_str()) * 0.01;
+    panel.camera_theta_y += std::atof(op.params.at("dx").c_str()) * 0.01;
+    panel.camera.orbit(panel.camera_theta_x, panel.camera_theta_y);
+    panel.camera_user_controlled = true;
+    return loom::interaction::OperationResult::accepted(op, "camera orbit");
+  };
+  operations_->register_operation(camera_orbit_handler);
+
+  loom::interaction::OperationHandler camera_pan_handler;
+  camera_pan_handler.operation_type = "camera_pan";
+  camera_pan_handler.action = [this](const loom::interaction::Operation& op) {
+    const int index = std::atoi(op.params.at("panel").c_str());
+    if (index < 0 || index >= static_cast<int>(spatial_panels_.size())) {
+      return loom::interaction::OperationResult::denied("invalid panel");
+    }
+    SpatialPanelState& panel = spatial_panels_[index];
+    panel.camera.pan(std::atof(op.params.at("dx").c_str()) * 0.01,
+                     std::atof(op.params.at("dy").c_str()) * 0.01);
+    panel.camera_user_controlled = true;
+    return loom::interaction::OperationResult::accepted(op, "camera pan");
+  };
+  operations_->register_operation(camera_pan_handler);
+
+  loom::interaction::OperationHandler camera_zoom_handler;
+  camera_zoom_handler.operation_type = "camera_zoom";
+  camera_zoom_handler.action = [this](const loom::interaction::Operation& op) {
+    const int index = std::atoi(op.params.at("panel").c_str());
+    if (index < 0 || index >= static_cast<int>(spatial_panels_.size())) {
+      return loom::interaction::OperationResult::denied("invalid panel");
+    }
+    SpatialPanelState& panel = spatial_panels_[index];
+    const auto factor = op.params.find("factor");
+    panel.camera.zoom(std::atof(factor == op.params.end() ? "1.0"
+                                                         : factor->second.c_str()));
+    panel.camera_user_controlled = true;
+    return loom::interaction::OperationResult::accepted(op, "camera zoom");
+  };
+  operations_->register_operation(camera_zoom_handler);
+
   loom::interaction::OperationHandler zoom_handler;
   zoom_handler.operation_type = "timeline_zoom";
   zoom_handler.action = [this](const loom::interaction::Operation& op) {
@@ -1692,6 +1980,7 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     return loom::interaction::OperationResult::accepted(op, "timeline zoom");
   };
   operations_->register_operation(zoom_handler);
+
   loom::interaction::OperationHandler select_handler;
   select_handler.operation_type = "timeline_select";
   select_handler.action = [this](const loom::interaction::Operation& op) {
@@ -1703,6 +1992,7 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     return loom::interaction::OperationResult::accepted(op, "timeline select");
   };
   operations_->register_operation(select_handler);
+
   loom::interaction::OperationHandler replay_handler;
   replay_handler.operation_type = "timeline_replay";
   replay_handler.action = [this](const loom::interaction::Operation& op) {
@@ -1725,6 +2015,15 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     return loom::interaction::OperationResult::accepted(op, "timeline replay");
   };
   operations_->register_operation(replay_handler);
+
+  if (scheduler_ != nullptr) {
+    scheduler_->set_worker_factory(
+        [this](const loom::schedule::ExecutionRequest&,
+               const loom::task::Task& task) {
+          return std::make_unique<ObjectLookupWorker>(object_store_, task_store_,
+                                                      task);
+        });
+  }
 }
 
 void LoomDesktop::execute_command(const std::string& line) {
@@ -1736,19 +2035,27 @@ void LoomDesktop::exec_command(const std::string& line) {
     run_desktop_command(line);
     return;
   }
-  const auto parsed = loom::interaction::CommandParser().parse(line);
+  auto parsed = loom::interaction::CommandParser().parse(line);
   if (!parsed.ok) {
-    run_desktop_command(line);
-    return;
+    parsed.ok = true;
+    parsed.operation.type = "desktop_command";
+    parsed.operation.targets.push_back(line);
   }
   loom::interaction::Operation operation = parsed.operation;
-  operation.type = "desktop_command";
   operation.origin = loom::interaction::OperationOrigin::Command;
+  operation.requested_by = "user";
   operation.operation_id =
-      "desktop-command-" + std::to_string(++event_counter_) + "-" + line;
+      "command-" + std::to_string(++event_counter_) + "-" +
+      std::to_string(std::hash<std::string>{}(line));
   operation.idempotency_key = operation.operation_id;
   operation.params["raw"] = line;
-  operations_->execute(operation);
+  const auto result = operations_->execute(operation);
+  if (!result.success) {
+    header_message_ = "操作被拒绝: " + result.error;
+    header_message_until_ = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(6);
+    update_header_hud();
+  }
 }
 
 void LoomDesktop::set_workspace_root(const std::string& root) {
@@ -1798,48 +2105,6 @@ std::string resolved_path(const std::string& path) {
   }
   return std::string(cwd) + "/" + expanded;
 }
-
-class SummaryWorker final : public loom::schedule::Worker {
- public:
-  SummaryWorker(loom::object::ObjectStore* objects,
-                loom::task::TaskStore* tasks)
-      : objects_(objects), tasks_(tasks) {}
-
-  std::string name() const override { return "summary"; }
-
-  loom::schedule::WorkerResult execute(
-      loom::schedule::WorkerContext& context) override {
-    if (context.cancelled.load()) {
-      return {false, "", "cancelled", false};
-    }
-    if (context.report_progress) {
-      context.report_progress(25);
-    }
-    if (context.checkpoint) {
-      context.checkpoint("counting objects");
-    }
-    const std::size_t object_count =
-        objects_ != nullptr ? objects_->load_all().size() : 0;
-    if (context.report_progress) {
-      context.report_progress(60);
-    }
-    const std::size_t task_count =
-        tasks_ != nullptr ? tasks_->load_all().size() : 0;
-    if (context.cancelled.load()) {
-      return {false, "", "cancelled", false};
-    }
-    if (context.report_progress) {
-      context.report_progress(100);
-    }
-    return {true, "objects=" + std::to_string(object_count) +
-                      " tasks=" + std::to_string(task_count),
-            "", false};
-  }
-
- private:
-  loom::object::ObjectStore* objects_ = nullptr;
-  loom::task::TaskStore* tasks_ = nullptr;
-};
 
 }  // namespace
 
@@ -2110,6 +2375,31 @@ void LoomDesktop::save_profile() {
   }
 }
 
+std::vector<loom::platform::EventEnvelope> LoomDesktop::history_for(
+    const std::string& kind, const std::string& id) const {
+  std::vector<loom::platform::EventEnvelope> events;
+  if (event_store_ == nullptr || id.empty()) {
+    return events;
+  }
+  event_store_->load_events_matching(id, events);
+  if (kind == "task" && task_store_ != nullptr) {
+    loom::task::Task task;
+    if (task_store_->load_task(id, task)) {
+      for (const std::string& entry : task.history) {
+        loom::platform::EventEnvelope event;
+        event.event_id = "task-history-" + id + "-" +
+                         std::to_string(events.size());
+        event.event_type = "task.history";
+        event.occurred_at_ms = task.updated_at_ms;
+        event.source_id = "loom-task";
+        event.payload = entry;
+        events.push_back(event);
+      }
+    }
+  }
+  return events;
+}
+
 void LoomDesktop::reload_content() {
   if (object_store_ != nullptr) {
     objects_ = object_store_->load_all();
@@ -2235,6 +2525,7 @@ std::vector<CommandDoc> command_docs() {
       {"run [timeout_ms]", "后台调度已授权任务并执行最小示例 Worker，可设超时"},
       {"cancel <任务ID>", "取消排队/运行中的任务（运行中发送协作取消信号）"},
       {"events [数量]", "查看最近事件及关联 ID"},
+      {"history object|task <ID>", "按对象或任务查询时间轴历史"},
       {"app <名称|close>", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭"},
       {"close", "关闭当前嵌入应用（等价 app close，快捷键 F8）"},
       {"apps", "列出可嵌入的内置应用"},
@@ -2780,13 +3071,13 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       }
       loom::schedule::ExecutionRequest request;
       request.task_id = task.task_id;
-      request.worker_name = "summary";
+      request.worker_name = task.execution.empty() ? "object_lookup"
+                                                   : task.execution;
       request.correlation_id =
           "run-" + std::to_string(now_ms) + "-" + task.task_id;
       request.causation_id = "";
       request.timeout_ms = timeout_ms;
-      auto worker = std::make_unique<SummaryWorker>(object_store_, task_store_);
-      if (scheduler_->submit(request, std::move(worker))) {
+      if (scheduler_->submit(request)) {
         submitted = true;
       }
     }
@@ -2835,6 +3126,27 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       }
     }
     feedback(text.empty() ? "没有事件" : text);
+  } else if (command == "history") {
+    std::string kind;
+    input >> kind;
+    std::string id;
+    std::getline(input, id);
+    id = trimmed(id);
+    kind = lowered(trimmed(kind));
+    if ((kind != "object" && kind != "task") || id.empty()) {
+      feedback("用法: history object|task <ID>");
+      return;
+    }
+    const auto events = history_for(kind, id);
+    std::string text;
+    for (const auto& event : events) {
+      if (!text.empty()) text += " · ";
+      text += event.event_type;
+      if (!event.payload.empty()) text += "[" + event.payload + "]";
+    }
+    feedback(events.empty() ? "没有历史记录: " + id
+                            : kind + " " + id + " · " + text);
+    refresh_timeline_panel(true);
   } else if (command == "close" || command == "quit") {
     close_embedded_applications();
     save_profile();
@@ -3315,14 +3627,20 @@ void LoomDesktop::refresh_navigation_panel() {
   for (std::size_t index = 0; index < count; ++index) {
     const loom::object::Object& object = objects_[index];
     const int type = loom::object::type_id(object.type);
-    const double x = (index % 2 == 0) ? -0.45 : 0.45;
-    const double y = 2.0 - static_cast<double>(index) * 0.42;
-    const double z = (static_cast<double>(type % 3) - 1.0) * 0.7;
+    const double x = object.spatial_initialized
+                         ? object.position[0]
+                         : ((index % 2 == 0) ? -0.45 : 0.45);
+    const double y = object.spatial_initialized
+                         ? object.position[1]
+                         : 2.0 - static_cast<double>(index) * 0.42;
+    const double z = object.spatial_initialized
+                         ? object.position[2]
+                         : (static_cast<double>(type % 3) - 1.0) * 0.7;
     panel.scene.add_node(make_spatial_node(object.object_id, type % 3, x, y, z,
                                            0.42, 0.42, 0.42));
     if (index > 0) {
-      panel.scene.set_connection(static_cast<int>(index - 1),
-                                 static_cast<int>(index));
+      panel.scene.set_connection(objects_[index - 1].object_id,
+                                 object.object_id);
     }
   }
   if (!selected_object_id_.empty()) {
@@ -3366,26 +3684,51 @@ void LoomDesktop::refresh_context_panel() {
   }
   panel.scene.clear();
   if (selected_index >= 0) {
-    panel.scene.add_node(make_spatial_node("sel", 1, 0.0, 0.0, 0.0, 0.9, 0.9,
-                                           0.9));
+    const std::string selected_id = objects_[selected_index].object_id;
+    panel.scene.add_node(make_spatial_node(selected_id, 1, 0.0, 0.0, 0.0,
+                                           0.9, 0.9, 0.9));
+    std::vector<std::string> related;
+    if (object_store_ != nullptr) {
+      for (const auto& relation : object_store_->relations_of(selected_id)) {
+        const std::string other =
+            relation.from_object_id == selected_id ? relation.to_object_id
+                                                   : relation.from_object_id;
+        if (std::find(related.begin(), related.end(), other) == related.end()) {
+          related.push_back(other);
+        }
+      }
+    }
     const std::string source = objects_[selected_index].source;
-    int ring = 0;
     for (std::size_t index = 0;
-         index < objects_.size() && ring < 8; ++index) {
+         index < objects_.size() && related.size() < 8; ++index) {
       if (static_cast<int>(index) == selected_index ||
           objects_[index].source != source) {
         continue;
       }
+      if (std::find(related.begin(), related.end(), objects_[index].object_id) ==
+          related.end()) {
+        related.push_back(objects_[index].object_id);
+      }
+    }
+    int ring = 0;
+    for (const std::string& id : related) {
+      const loom::object::Object* object = nullptr;
+      for (const auto& candidate : objects_) {
+        if (candidate.object_id == id) {
+          object = &candidate;
+          break;
+        }
+      }
+      if (object == nullptr) continue;
       const double angle = ring * 2.399963;
       panel.scene.add_node(make_spatial_node(
-          "ring" + std::to_string(ring),
-          loom::object::type_id(objects_[index].type) % 3,
+          id, loom::object::type_id(object->type) % 3,
           0.9 * std::cos(angle), 0.2 * std::sin(angle * 0.7),
           0.9 * std::sin(angle), 0.4, 0.4, 0.4));
-      panel.scene.set_connection(0, ring + 1);
+      panel.scene.set_connection(selected_id, id);
       ++ring;
     }
-    panel.scene.select_node_by_id("sel", true);
+    panel.scene.select_node_by_id(selected_id, true);
   }
   std::vector<uint8_t> rgba;
   int width = 0;
@@ -3409,14 +3752,21 @@ void LoomDesktop::refresh_central_panel() {
   const std::size_t count =
       std::min(objects_.size(), static_cast<std::size_t>(8));
   for (std::size_t index = 0; index < count; ++index) {
+    const loom::object::Object& object = objects_[index];
     const double angle = static_cast<double>(index) * 2.399963;
     const int color =
-        static_cast<int>(loom::object::type_id(objects_[index].type) % 3);
-    panel.scene.add_node(make_spatial_node(
-        objects_[index].object_id, color, 2.4 * std::cos(angle),
-        0.35 + 0.25 * std::sin(angle * 0.5), 2.4 * std::sin(angle) - 0.4,
-        0.55, 0.55, 0.55));
-    panel.scene.set_connection(0, static_cast<int>(index) + 1);
+        static_cast<int>(loom::object::type_id(object.type) % 3);
+    const double x = object.spatial_initialized ? object.position[0]
+                                                : 2.4 * std::cos(angle);
+    const double y = object.spatial_initialized
+                         ? object.position[1]
+                         : 0.35 + 0.25 * std::sin(angle * 0.5);
+    const double z = object.spatial_initialized
+                         ? object.position[2]
+                         : 2.4 * std::sin(angle) - 0.4;
+    panel.scene.add_node(make_spatial_node(object.object_id, color, x, y, z,
+                                           0.55, 0.55, 0.55));
+    panel.scene.set_connection("app", object.object_id);
   }
   if (!selected_object_id_.empty()) {
     panel.scene.select_node_by_id(selected_object_id_, true);

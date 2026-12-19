@@ -19,6 +19,19 @@ bool is_reserved(const std::string& token) {
          token == "target" || token == "object" || token == "into";
 }
 
+PermissionScope permission_for_verb(const std::string& verb) {
+  if (verb == "app" || verb == "box" || verb == "scan" || verb == "reload" ||
+      verb == "style" || verb == "theme" || verb == "speed" ||
+      verb == "layout" || verb == "central" || verb == "dock" ||
+      verb == "font" || verb == "color" || verb == "close" ||
+      verb == "quit" || verb == "request" || verb == "answer" ||
+      verb == "approve" || verb == "cancel" || verb == "run" ||
+      verb == "move_object" || verb == "link_objects") {
+    return PermissionScope::LocalReversible;
+  }
+  return PermissionScope::ReadOnly;
+}
+
 }  // namespace
 
 std::vector<CommandParser::Token> CommandParser::tokenize(
@@ -100,6 +113,7 @@ CommandParseResult CommandParser::parse(const std::string& line) {
   op.origin = OperationOrigin::Command;
   op.requested_by = "user";
   op.context_id = "default";
+  op.permission_scope = permission_for_verb(verb);
 
   // Attribute form: name[ext] e.g. archive[7z].
   const size_t bracket = verb.find('[');

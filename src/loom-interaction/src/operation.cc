@@ -50,12 +50,64 @@ void OperationEngine::register_operation(const OperationHandler& handler) {
   handlers_[handler.operation_type] = handler;
 }
 
+void OperationEngine::set_permission_checker(PermissionChecker checker) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  permission_checker_ = std::move(checker);
+}
+
+void OperationEngine::set_event_sink(EventSink sink) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  event_sink_ = std::move(sink);
+}
+
+bool OperationEngine::permitted(const Operation& op) const {
+  if (!permission_checker_) {
+    return op.permission_scope != PermissionScope::Credential &&
+           op.permission_scope != PermissionScope::System &&
+           op.permission_scope != PermissionScope::Network;
+  }
+  return permission_checker_(op);
+}
+
+void OperationEngine::emit(const Operation& op, const OperationResult& result) {
+  if (!event_sink_) {
+    return;
+  }
+  event_sink_(op, result);
+}
+
+OperationResult OperationEngine::validate(const Operation& op) {
+  OperationResult result;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (handlers_.count(op.type) == 0) {
+      result = OperationResult::denied("no handler for operation type '" +
+                                       op.type + "'");
+      emit(op, result);
+      return result;
+    }
+  }
+  if (!permitted(op)) {
+    result = OperationResult::denied("permission denied for operation type '" +
+                                     op.type + "'");
+    emit(op, result);
+    return result;
+  }
+  result.success = true;
+  result.status = "valid";
+  return result;
+}
+
 bool OperationEngine::has_handler(const std::string& operation_type) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return handlers_.count(operation_type) > 0;
 }
 
 OperationResult OperationEngine::execute(const Operation& op) {
+  OperationResult validation = validate(op);
+  if (!validation.success) {
+    return validation;
+  }
   const std::string key = op.idempotency_key.empty()
                              ? op.operation_id + ":" + op.type
                              : op.idempotency_key;
@@ -67,7 +119,10 @@ OperationResult OperationEngine::execute(const Operation& op) {
     }
     const auto it = handlers_.find(op.type);
     if (it == handlers_.end()) {
-      return OperationResult::denied("no handler for operation type '" + op.type + "'");
+      OperationResult denied = OperationResult::denied(
+          "no handler for operation type '" + op.type + "'");
+      emit(op, denied);
+      return denied;
     }
     handler = it->second;
   }
@@ -81,6 +136,7 @@ OperationResult OperationEngine::execute(const Operation& op) {
     }
   }
   const std::string status = result.status == "accepted" ? "accepted" : "produced";
+  emit(op, result);
   return result;
 }
 

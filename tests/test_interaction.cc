@@ -67,6 +67,32 @@ int test_engine() {
   return ok ? 0 : 1;
 }
 
+int test_permissions() {
+  loom::interaction::OperationEngine engine;
+  engine.register_operation(loom::interaction::OperationHandler{
+      "open", [](const loom::interaction::Operation& op) {
+        return loom::interaction::OperationResult::accepted(op, "ok");
+      }});
+  int events = 0;
+  engine.set_event_sink(
+      [&events](const loom::interaction::Operation&,
+                const loom::interaction::OperationResult&) { ++events; });
+  loom::interaction::Operation denied;
+  denied.operation_id = "op-denied";
+  denied.type = "open";
+  denied.permission_scope = loom::interaction::PermissionScope::System;
+  bool ok = !engine.execute(denied).success && events == 1;
+  loom::interaction::Operation allowed;
+  allowed.operation_id = "op-allowed";
+  allowed.type = "open";
+  allowed.permission_scope =
+      loom::interaction::PermissionScope::LocalReversible;
+  ok = ok && engine.execute(allowed).success && events == 2;
+  ok = ok && engine.validate(allowed).success;
+  std::printf("test_permissions: %s\n", ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
 int test_shortcuts() {
   loom::interaction::ShortcutRegistry registry;
   loom::interaction::Operation op;
@@ -91,6 +117,7 @@ int main() {
   int rc = 0;
   rc |= test_parser();
   rc |= test_engine();
+  rc |= test_permissions();
   rc |= test_shortcuts();
   return rc;
 }

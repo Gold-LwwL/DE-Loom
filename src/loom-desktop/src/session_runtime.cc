@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <utility>
 
@@ -35,7 +36,9 @@ class EventStoreModule final : public RunnableModule {
     return {true, "", ""};
   }
 
-  RuntimeHealth Health() override { return {ok_, "", ok_ ? "" : "not open"}; }
+  RuntimeHealth Health() override {
+    return {ok_, "", ok_ ? "" : "not open", ok_ ? "healthy" : "failed"};
+  }
 
   void Subscribe(RuntimeModuleEventHandler handler) override {
     if (handler) {
@@ -71,7 +74,9 @@ class QuestionStoreModule final : public RunnableModule {
     return {true, "", ""};
   }
 
-  RuntimeHealth Health() override { return {ok_, "", ok_ ? "" : "not open"}; }
+  RuntimeHealth Health() override {
+    return {ok_, "", ok_ ? "" : "not open", ok_ ? "healthy" : "failed"};
+  }
 
   void Subscribe(RuntimeModuleEventHandler handler) override {
     if (handler) {
@@ -107,7 +112,9 @@ class ObjectStoreModule final : public RunnableModule {
     return {true, "", ""};
   }
 
-  RuntimeHealth Health() override { return {ok_, "", ok_ ? "" : "not open"}; }
+  RuntimeHealth Health() override {
+    return {ok_, "", ok_ ? "" : "not open", ok_ ? "healthy" : "failed"};
+  }
 
   void Subscribe(RuntimeModuleEventHandler handler) override {
     if (handler) {
@@ -150,7 +157,9 @@ class TaskStoreModule final : public RunnableModule {
     return {true, "", ""};
   }
 
-  RuntimeHealth Health() override { return {ok_, "", ok_ ? "" : "not open"}; }
+  RuntimeHealth Health() override {
+    return {ok_, "", ok_ ? "" : "not open", ok_ ? "healthy" : "failed"};
+  }
 
   void Subscribe(RuntimeModuleEventHandler handler) override {
     if (handler) {
@@ -165,6 +174,40 @@ class TaskStoreModule final : public RunnableModule {
   loom::task::TaskStore& store_;
   loom::platform::EventStore& events_;
   std::string path_;
+  std::string name_;
+  bool ok_ = false;
+};
+
+class OperationEngineModule final : public RunnableModule {
+ public:
+  explicit OperationEngineModule(loom::interaction::OperationEngine& engine)
+      : engine_(engine), name_("OperationEngine") {
+    name = name_.c_str();
+  }
+
+  InitResult Init(ApplicationRuntime&, void*) override {
+    ok_ = true;
+    return {true, "", ""};
+  }
+
+  CloseResult Close(ApplicationRuntime&) override {
+    ok_ = true;
+    return {true, "", ""};
+  }
+
+  RuntimeHealth Health() override {
+    return {ok_, "", ok_ ? "" : "stopped", ok_ ? "healthy" : "failed"};
+  }
+
+  void Subscribe(RuntimeModuleEventHandler handler) override {
+    if (handler) {
+      handler(RuntimeModuleEvent{"runtime.module.ping", name_, "ping", 0,
+                                 loom::runtime::RuntimeError{}, false});
+    }
+  }
+
+ private:
+  loom::interaction::OperationEngine& engine_;
   std::string name_;
   bool ok_ = false;
 };
@@ -189,7 +232,9 @@ class BrainModule final : public RunnableModule {
     return {true, "", ""};
   }
 
-  RuntimeHealth Health() override { return {ok_, "", ok_ ? "" : "stopped"}; }
+  RuntimeHealth Health() override {
+    return {ok_, "", ok_ ? "" : "stopped", ok_ ? "healthy" : "failed"};
+  }
 
   void Subscribe(RuntimeModuleEventHandler handler) override {
     if (handler) {
@@ -222,7 +267,9 @@ class SchedulerModule final : public RunnableModule {
     return {true, "", ""};
   }
 
-  RuntimeHealth Health() override { return {ok_, "", ok_ ? "" : "stopped"}; }
+  RuntimeHealth Health() override {
+    return {ok_, "", ok_ ? "" : "stopped", ok_ ? "healthy" : "failed"};
+  }
 
   void Subscribe(RuntimeModuleEventHandler handler) override {
     if (handler) {
@@ -245,6 +292,7 @@ struct SessionRuntime::Impl {
   std::unique_ptr<loom::object::ObjectStore> objects;
   std::unique_ptr<loom::task::TaskStore> tasks;
   std::unique_ptr<loom::interaction::OperationEngine> operations;
+  std::unique_ptr<loom::platform::ModelGateway> model_gateway;
   std::unique_ptr<loom::brain::StateCollector> collector;
   std::unique_ptr<loom::brain::Brain> brain;
   std::unique_ptr<loom::schedule::Scheduler> scheduler;
@@ -252,6 +300,7 @@ struct SessionRuntime::Impl {
   std::unique_ptr<QuestionStoreModule> question_module;
   std::unique_ptr<ObjectStoreModule> object_module;
   std::unique_ptr<TaskStoreModule> task_module;
+  std::unique_ptr<OperationEngineModule> operation_module;
   std::unique_ptr<BrainModule> brain_module;
   std::unique_ptr<SchedulerModule> scheduler_module;
   std::unique_ptr<ApplicationRuntime> runtime;
@@ -277,10 +326,16 @@ bool SessionRuntime::start(const std::string& state_dir, std::string* error) {
   impl_->objects = std::make_unique<loom::object::ObjectStore>();
   impl_->tasks = std::make_unique<loom::task::TaskStore>();
   impl_->operations = std::make_unique<loom::interaction::OperationEngine>();
+  const char* model_url = std::getenv("LOOM_MODEL_URL");
+  if (model_url != nullptr && model_url[0] != '\0') {
+    impl_->model_gateway = std::make_unique<loom::platform::ModelGateway>();
+    impl_->model_gateway->configure(model_url);
+  }
   impl_->collector = std::make_unique<loom::brain::StateCollector>();
   impl_->brain = std::make_unique<loom::brain::Brain>(
-      impl_->events.get(), impl_->questions.get(), impl_->tasks.get(), nullptr,
-      impl_->operations.get(), impl_->collector.get());
+      impl_->events.get(), impl_->questions.get(), impl_->tasks.get(),
+      impl_->model_gateway.get(), impl_->operations.get(),
+      impl_->collector.get());
   impl_->scheduler = std::make_unique<loom::schedule::Scheduler>(
       *impl_->tasks, 4, impl_->events.get());
 
@@ -310,6 +365,8 @@ bool SessionRuntime::start(const std::string& state_dir, std::string* error) {
   impl_->task_module =
       std::make_unique<TaskStoreModule>(*impl_->tasks, *impl_->events);
   impl_->task_module->set_path(state_dir + "/loom-tasks.db");
+  impl_->operation_module =
+      std::make_unique<OperationEngineModule>(*impl_->operations);
   impl_->brain_module = std::make_unique<BrainModule>(*impl_->brain);
   impl_->scheduler_module =
       std::make_unique<SchedulerModule>(*impl_->scheduler);
@@ -327,6 +384,7 @@ bool SessionRuntime::start(const std::string& state_dir, std::string* error) {
   config.module_registrars.push_back(add(impl_->question_module.get()));
   config.module_registrars.push_back(add(impl_->object_module.get()));
   config.module_registrars.push_back(add(impl_->task_module.get()));
+  config.module_registrars.push_back(add(impl_->operation_module.get()));
   config.module_registrars.push_back(add(impl_->brain_module.get()));
   config.module_registrars.push_back(add(impl_->scheduler_module.get()));
   impl_->runtime = std::make_unique<ApplicationRuntime>(config);
@@ -335,7 +393,11 @@ bool SessionRuntime::start(const std::string& state_dir, std::string* error) {
   const bool core_ok =
       state.modules.at("EventStore").ok &&
       state.modules.at("QuestionStore").ok &&
-      state.modules.at("TaskStore").ok;
+      state.modules.at("ObjectStore").ok &&
+      state.modules.at("TaskStore").ok &&
+      state.modules.at("OperationEngine").ok &&
+      state.modules.at("Brain").ok &&
+      state.modules.at("Scheduler").ok;
   if (!core_ok) {
     last_error_ = "core session modules failed to initialize";
     if (error) *error = last_error_;
@@ -397,6 +459,29 @@ loom::runtime::RuntimeStateSnapshot SessionRuntime::state() const {
     return {};
   }
   return impl_->runtime->state();
+}
+
+loom::runtime::RuntimeHealth SessionRuntime::health() const {
+  if (impl_ == nullptr || impl_->runtime == nullptr || !started_) {
+    return {false, "", "session not started", "stopped"};
+  }
+  const auto snapshot = impl_->runtime->state();
+  const char* core[] = {"EventStore", "QuestionStore", "ObjectStore",
+                        "TaskStore", "OperationEngine", "Brain", "Scheduler"};
+  for (const char* name : core) {
+    const auto it = snapshot.modules.find(name);
+    if (it == snapshot.modules.end() || !it->second.ok) {
+      return {false, "", std::string(name) + " unavailable", "failed"};
+    }
+  }
+  return {true, "", "", "healthy"};
+}
+
+std::string SessionRuntime::model_status() const {
+  if (impl_ == nullptr || impl_->brain == nullptr) {
+    return "disabled";
+  }
+  return impl_->brain->model_status();
 }
 
 }  // namespace loom::desktop

@@ -53,6 +53,29 @@ class ObjectStore : public loom::platform::SchemaStore {
   std::vector<Object> load_all() const;
   bool get(const std::string& object_id, Object& out) const;
 
+  // Persisted spatial transform and object-to-object relations.
+  bool set_spatial_transform(const std::string& object_id, double x, double y,
+                             double z, double rx, double ry, double rz,
+                             double sx, double sy, double sz);
+  bool get_spatial_transform(const std::string& object_id, double& x, double& y,
+                             double& z, double& rx, double& ry, double& rz,
+                             double& sx, double& sy, double& sz) const;
+
+  struct ObjectRelation {
+    std::string from_object_id;
+    std::string to_object_id;
+    std::string relation;
+    std::string origin;
+    int64_t created_at_ms = 0;
+  };
+  bool add_relation(const std::string& from_object_id,
+                    const std::string& to_object_id,
+                    const std::string& relation, const std::string& origin);
+  bool remove_relation(const std::string& from_object_id,
+                       const std::string& to_object_id);
+  std::vector<ObjectRelation> relations_of(const std::string& object_id) const;
+  std::vector<ObjectRelation> load_relations() const;
+
   // Load scan notes (e.g. permission denied, mount skipped).
   std::vector<ScanError> load_notes() const;
 
@@ -61,7 +84,7 @@ class ObjectStore : public loom::platform::SchemaStore {
 
   // ADR-004: schema migration hooks (capability increment only).
   const char* store_name() const { return "ObjectStore"; }
-  int64_t schema_version() const { return 2; }
+  int64_t schema_version() const { return 3; }
   bool migrate(loom::platform::MigrationContext& ctx);
   bool restore_backup(const std::string& backup_path);
   const std::string& db_path() const { return path_; }

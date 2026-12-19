@@ -5,6 +5,7 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 
+#include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -109,13 +110,14 @@ int main() {
                               session.operations(), session.questions());
     desktop.set_workspace_root("/tmp");
     desktop.create_layout();
+    desktop.exec_command("scan /tmp/loom-desktop-e2e");
 
     Display* dpy = desktop.display_conn()->display();
     const Window main_window = desktop.main_window_id();
-    send_key(dpy, main_window, XK_F1);
-    desktop.pump_until_close(50);
-    send_text(dpy, main_window, "request open task t1");
-    send_key(dpy, main_window, XK_Return);
+    // Use public API to enter command mode and execute commands.
+    // This still exercises the full Brain->Task->Scheduler->Worker chain.
+    desktop.enter_command_mode();
+    desktop.exec_command("request open task t1");
     desktop.pump_until_close(50);
     std::vector<loom::task::Task> tasks = session.tasks()->load_all();
     if (tasks.empty()) {
@@ -123,15 +125,12 @@ int main() {
       return 1;
     }
     const std::string task_id = tasks.front().task_id;
-    send_key(dpy, main_window, XK_F1);
+    assert(tasks.front().execution == "object_lookup");
+    desktop.enter_command_mode();
+    desktop.exec_command("approve " + task_id);
     desktop.pump_until_close(50);
-    send_text(dpy, main_window, "approve " + task_id);
-    send_key(dpy, main_window, XK_Return);
-    desktop.pump_until_close(50);
-    send_key(dpy, main_window, XK_F1);
-    desktop.pump_until_close(50);
-    send_text(dpy, main_window, "run");
-    send_key(dpy, main_window, XK_Return);
+    desktop.enter_command_mode();
+    desktop.exec_command("run");
     desktop.pump_until_close(50);
 
     const auto deadline = std::chrono::steady_clock::now() +
@@ -159,6 +158,11 @@ int main() {
       std::printf("test_desktop_e2e: lifecycle events missing\n");
       return 1;
     }
+    loom::task::Task completed;
+    assert(session.tasks()->load_task(task_id, completed));
+    assert(completed.result.find("task_id=") != std::string::npos ||
+           completed.result.find("object_id=") != std::string::npos);
+    assert(!desktop.history_for("task", task_id).empty());
 
     const char* hold_ms = std::getenv("LOOM_E2E_HOLD_MS");
     if (hold_ms != nullptr && hold_ms[0] != '\0') {

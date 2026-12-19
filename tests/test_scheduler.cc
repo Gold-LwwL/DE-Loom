@@ -279,6 +279,35 @@ int test_cancel_and_timeout() {
   return ok;
 }
 
+int test_worker_factory_and_result() {
+  Fixture fx;
+  const std::string id = create_task(fx.tasks, "factory");
+  approve_task(fx.tasks, id);
+  loom::schedule::Scheduler sched(fx.tasks, 1, &fx.events);
+  sched.set_worker_factory(
+      [](const loom::schedule::ExecutionRequest&,
+         const loom::task::Task&) -> std::unique_ptr<loom::schedule::Worker> {
+        return std::make_unique<LambdaWorker>(
+            "factory", [](loom::schedule::WorkerContext&) {
+              return loom::schedule::WorkerResult{true, "looked-up", "", false};
+            });
+      });
+  loom::schedule::ExecutionRequest req;
+  req.task_id = id;
+  req.correlation_id = "corr-factory";
+  const bool submitted = sched.submit(req);
+  const auto report = sched.run_until_idle();
+  loom::task::Task task;
+  fx.tasks.load_task(id, task);
+  const bool ok = submitted && report.completed == 1 &&
+                  task.state == loom::task::TaskState::Completed &&
+                  task.execution == "factory" && task.result == "looked-up";
+  std::printf("worker factory: submitted=%d execution=%s result=%s\n",
+              (int)submitted, task.execution.c_str(), task.result.c_str());
+  std::printf("test_worker_factory_and_result: %s\n", ok ? "PASS" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -288,5 +317,6 @@ int main() {
   if (!test_state_persistence_and_recovery()) rc = 1;
   if (!test_timeline_and_gpu()) rc = 1;
   if (!test_cancel_and_timeout()) rc = 1;
+  if (!test_worker_factory_and_result()) rc = 1;
   return rc;
 }

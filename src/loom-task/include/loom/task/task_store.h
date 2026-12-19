@@ -53,6 +53,16 @@ class TaskStore : public loom::platform::SchemaStore {
 
   bool load_task(const std::string& task_id, Task& out);
 
+  // Persists the worker identity and final execution result. State must already
+  // have been moved by the legal TaskStore state machine.
+  bool record_execution(const std::string& task_id,
+                        const std::string& worker_name,
+                        const std::string& result, const std::string& error,
+                        TaskState state, const std::string& actor,
+                        const std::string& event_id = "",
+                        const std::string& correlation_id = "",
+                        const std::string& causation_id = "");
+
   // Appends a durable execution checkpoint for crash recovery.
   bool append_checkpoint(const TaskCheckpoint& checkpoint);
 
