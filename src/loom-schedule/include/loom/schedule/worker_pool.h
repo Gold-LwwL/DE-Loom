@@ -23,12 +23,15 @@ class WorkerPool {
 
   // Submits a worker job to a worker thread; blocks until it completes.
   std::future<WorkerResult> submit(std::unique_ptr<Worker> worker);
+  std::future<WorkerResult> submit(std::unique_ptr<Worker> worker,
+                                   std::shared_ptr<WorkerContext> context);
 
   int max_concurrent() const { return max_concurrent_; }
 
  private:
   struct Job {
     std::unique_ptr<Worker> worker;
+    std::shared_ptr<WorkerContext> context;
     std::promise<WorkerResult> promise;
   };
 

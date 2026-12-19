@@ -1,16 +1,22 @@
 #pragma once
 
 #include <future>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "loom/platform/event.h"
 #include "loom/schedule/recipes.h"
 #include "loom/schedule/worker.h"
 #include "loom/schedule/worker_pool.h"
 #include "loom/task/task_store.h"
+
+namespace loom::platform {
+class EventStore;
+}
 
 namespace loom::schedule {
 
@@ -24,6 +30,8 @@ struct ExecutionRequest {
   std::string recipe_id;
   uint32_t recipe_version = 1;
   std::string workflow_id;
+  std::string correlation_id;
+  std::string causation_id;
 };
 
 // Minimal Scheduler (docs/09): queues executions, respects dependencies and a
@@ -31,7 +39,8 @@ struct ExecutionRequest {
 // executes business logic itself (workers do the work).
 class Scheduler {
  public:
-  Scheduler(task::TaskStore& tasks, int cpu_budget = 4);
+  Scheduler(task::TaskStore& tasks, int cpu_budget = 4,
+            loom::platform::EventStore* events = nullptr);
   ~Scheduler();
 
   Scheduler(const Scheduler&) = delete;
@@ -81,10 +90,16 @@ class Scheduler {
   bool deps_completed(const Entry& entry) const;
   bool is_terminal(task::TaskState state) const;
   void apply_result(Entry& entry);
+  void emit_event(const std::string& type, const std::string& payload,
+                  const std::string& correlation_id = "",
+                  const std::string& causation_id = "");
 
   task::TaskStore& tasks_;
+  loom::platform::EventStore* events_ = nullptr;
   WorkerPool pool_;
   mutable std::mutex mutex_;
+  mutable std::mutex event_mutex_;
+  std::atomic<uint64_t> event_sequence_{0};
   std::map<std::string, Entry> entries_;
 };
 

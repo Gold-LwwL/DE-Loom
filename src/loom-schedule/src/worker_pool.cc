@@ -25,11 +25,17 @@ WorkerPool::~WorkerPool() {
 }
 
 std::future<WorkerResult> WorkerPool::submit(std::unique_ptr<Worker> worker) {
+  return submit(std::move(worker), nullptr);
+}
+
+std::future<WorkerResult> WorkerPool::submit(
+    std::unique_ptr<Worker> worker, std::shared_ptr<WorkerContext> context) {
   std::future<WorkerResult> future;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     Job job;
     job.worker = std::move(worker);
+    job.context = std::move(context);
     future = job.promise.get_future();
     jobs_.push_back(std::move(job));
   }
@@ -49,11 +55,21 @@ void WorkerPool::worker_loop() {
       job = std::move(jobs_.front());
       jobs_.pop_front();
     }
-    WorkerContext context;
     // Jobs are executed one per thread; cancellation is cooperative.
     WorkerResult result;
     try {
-      result = job.worker->execute(context);
+      if (job.context != nullptr) {
+        if (job.context->started) {
+          job.context->started();
+        }
+        result = job.worker->execute(*job.context);
+      } else {
+        WorkerContext context;
+        if (context.started) {
+          context.started();
+        }
+        result = job.worker->execute(context);
+      }
     } catch (const std::exception& error) {
       result.ok = false;
       result.error = std::string("worker exception: ") + error.what();

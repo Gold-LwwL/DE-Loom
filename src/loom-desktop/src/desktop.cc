@@ -8,11 +8,16 @@
 #include "loom/graphics/monitors.h"
 
 #include "loom/platform/event_store.h"
+#include "loom/platform/question_store.h"
 
 #include "loom/object/object_store.h"
 #include "loom/object/scanner.h"
 #include "loom/task/task_store.h"
+#include "loom/brain/brain.h"
+#include "loom/interaction/operation.h"
 #include "loom/interaction/shortcuts.h"
+#include "loom/schedule/scheduler.h"
+#include "loom/schedule/worker.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -219,6 +224,7 @@ LoomDesktop::LoomDesktop(const DesktopConfig& config, Logging* logger)
 }
 
 LoomDesktop::~LoomDesktop() {
+  stop_scheduler();
   monitor_running_ = false;
   if (monitor_thread_.joinable()) {
     monitor_thread_.join();
@@ -1019,7 +1025,14 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
 
   // Lanes: 0 system, 1 tasks, 2 applications, 3 configuration changes.
   const auto lane_for_event = [](const std::string& type) {
-    if (type.find("task") != std::string::npos) {
+    if (type.find("task") != std::string::npos ||
+        type.find("brain.") != std::string::npos ||
+        type.find("scheduler.") != std::string::npos ||
+        type.find("worker.") != std::string::npos ||
+        type.find("user.question") != std::string::npos ||
+        type.find("desktop.request") != std::string::npos ||
+        type.find("desktop.answer") != std::string::npos ||
+        type.find("desktop.approve") != std::string::npos) {
       return 1;
     }
     if (type.find("app") != std::string::npos ||
@@ -1526,6 +1539,20 @@ void LoomDesktop::set_content_stores(loom::object::ObjectStore* objects,
   task_store_ = tasks;
 }
 
+void LoomDesktop::set_task_services(loom::brain::Brain* brain,
+                                    loom::schedule::Scheduler* scheduler,
+                                    loom::interaction::OperationEngine* operations,
+                                    loom::platform::QuestionStore* questions) {
+  brain_ = brain;
+  scheduler_ = scheduler;
+  operations_ = operations;
+  question_store_ = questions;
+}
+
+void LoomDesktop::execute_command(const std::string& line) {
+  exec_command(line);
+}
+
 void LoomDesktop::set_workspace_root(const std::string& root) {
   workspace_root_ = root;
 }
@@ -1573,6 +1600,48 @@ std::string resolved_path(const std::string& path) {
   }
   return std::string(cwd) + "/" + expanded;
 }
+
+class SummaryWorker final : public loom::schedule::Worker {
+ public:
+  SummaryWorker(loom::object::ObjectStore* objects,
+                loom::task::TaskStore* tasks)
+      : objects_(objects), tasks_(tasks) {}
+
+  std::string name() const override { return "summary"; }
+
+  loom::schedule::WorkerResult execute(
+      loom::schedule::WorkerContext& context) override {
+    if (context.cancelled.load()) {
+      return {false, "", "cancelled", false};
+    }
+    if (context.report_progress) {
+      context.report_progress(25);
+    }
+    if (context.checkpoint) {
+      context.checkpoint("counting objects");
+    }
+    const std::size_t object_count =
+        objects_ != nullptr ? objects_->load_all().size() : 0;
+    if (context.report_progress) {
+      context.report_progress(60);
+    }
+    const std::size_t task_count =
+        tasks_ != nullptr ? tasks_->load_all().size() : 0;
+    if (context.cancelled.load()) {
+      return {false, "", "cancelled", false};
+    }
+    if (context.report_progress) {
+      context.report_progress(100);
+    }
+    return {true, "objects=" + std::to_string(object_count) +
+                      " tasks=" + std::to_string(task_count),
+            "", false};
+  }
+
+ private:
+  loom::object::ObjectStore* objects_ = nullptr;
+  loom::task::TaskStore* tasks_ = nullptr;
+};
 
 }  // namespace
 
@@ -1722,11 +1791,13 @@ LoomDesktop::LaunchBox& LoomDesktop::ensure_box(const std::string& name) {
   return boxes_.back();
 }
 
-void LoomDesktop::record_event(const std::string& type,
-                               const std::string& payload,
-                               loom::platform::Severity severity) {
+std::string LoomDesktop::record_event(const std::string& type,
+                                      const std::string& payload,
+                                      loom::platform::Severity severity,
+                                      const std::string& correlation_id,
+                                      const std::string& causation_id) {
   if (event_store_ == nullptr) {
-    return;
+    return std::string();
   }
   const auto now_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1740,11 +1811,14 @@ void LoomDesktop::record_event(const std::string& type,
   event.occurred_at_ms = now_ms;
   event.observed_at_ms = now_ms;
   event.source_id = "loom-desktop";
+  event.correlation_id = correlation_id;
+  event.causation_id = causation_id;
   event.payload = payload;
   event.severity = severity;
   if (event_store_->add_event(event)) {
     refresh_timeline_panel(true);
   }
+  return event.event_id;
 }
 
 void LoomDesktop::apply_color_overrides() {
@@ -1855,6 +1929,39 @@ void LoomDesktop::reload_content() {
   update_header_hud();
 }
 
+void LoomDesktop::poll_scheduler_completion() {
+  if (!scheduler_finished_.exchange(false)) {
+    return;
+  }
+  scheduler_running_.store(false);
+  std::string report;
+  {
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
+    report = scheduler_report_;
+    scheduler_report_.clear();
+  }
+  if (task_store_ != nullptr) {
+    tasks_ = task_store_->load_all();
+  }
+  if (!report.empty()) {
+    header_message_ = report;
+    header_message_until_ = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(8);
+  }
+  refresh_navigation_panel();
+  refresh_context_panel();
+  refresh_central_panel();
+  refresh_timeline_panel(true);
+  update_header_hud();
+}
+
+void LoomDesktop::stop_scheduler() {
+  if (scheduler_thread_.joinable()) {
+    scheduler_thread_.join();
+  }
+  scheduler_running_.store(false);
+}
+
 void LoomDesktop::enter_command_mode() {
   if (command_mode_) {
     return;
@@ -1921,6 +2028,12 @@ std::vector<CommandDoc> command_docs() {
       {"select <编号|next|prev|路径片段>", "选择导航对象"},
       {"tasks", "显示任务统计"},
       {"task <任务ID>", "显示任务详情"},
+      {"request <文本>", "提交任务请求，由 Brain 生成提案或澄清问题"},
+      {"questions", "查看待回答问题"},
+      {"answer <问题ID> <文本>", "回答 Brain 的澄清问题"},
+      {"approve <任务ID>", "授权 Draft/Ready 任务进入可执行状态"},
+      {"run", "后台调度已授权任务并执行最小示例 Worker"},
+      {"events [数量]", "查看最近事件及关联 ID"},
       {"app <名称|close>", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭"},
       {"close", "关闭当前嵌入应用（等价 app close，快捷键 F8）"},
       {"apps", "列出可嵌入的内置应用"},
@@ -2214,6 +2327,237 @@ void LoomDesktop::exec_command(const std::string& line) {
     }
     feedback(found->task_id + " · " + loom::task::to_string(found->state) +
              " · " + found->description);
+  } else if (command == "request") {
+    std::string text;
+    std::getline(input, text);
+    text = trimmed(text);
+    if (text.empty()) {
+      feedback("用法: request <文本>，例如 request open task t1");
+      return;
+    }
+    if (brain_ == nullptr) {
+      feedback("Brain 服务不可用");
+      return;
+    }
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string correlation_id =
+        "corr-" + std::to_string(now_ms) + "-" +
+        std::to_string(++event_counter_);
+    const std::string causation_id =
+        record_event("desktop.request", "request=" + text,
+                     loom::platform::Severity::Info, correlation_id, "");
+    const auto result = brain_->submit_request(text, correlation_id,
+                                               causation_id);
+    if (task_store_ != nullptr) {
+      tasks_ = task_store_->load_all();
+    }
+    if (result.status == "proposed") {
+      feedback("已生成任务提案: " + result.task_id + " · " + result.detail);
+    } else if (result.status == "asked") {
+      feedback("需要澄清: " + result.question_id + " · " + result.detail);
+    } else {
+      feedback("请求失败: " + result.status + " · " + result.detail);
+    }
+    refresh_navigation_panel();
+    refresh_context_panel();
+    refresh_central_panel();
+    refresh_timeline_panel(true);
+    update_header_hud();
+  } else if (command == "questions") {
+    if (question_store_ == nullptr) {
+      feedback("问题存储不可用");
+      return;
+    }
+    std::vector<loom::platform::UserQuestion> pending;
+    question_store_->load_by_status("pending", pending);
+    if (pending.empty()) {
+      feedback("没有待回答问题");
+      return;
+    }
+    std::string text;
+    for (const auto& question : pending) {
+      if (!text.empty()) {
+        text += " · ";
+      }
+      text += question.question_id + ": " + question.question;
+    }
+    feedback(text);
+  } else if (command == "answer") {
+    std::string question_id;
+    input >> question_id;
+    std::string answer;
+    std::getline(input, answer);
+    answer = trimmed(answer);
+    if (question_id.empty() || answer.empty()) {
+      feedback("用法: answer <问题ID> <文本>");
+      return;
+    }
+    if (brain_ == nullptr) {
+      feedback("Brain 服务不可用");
+      return;
+    }
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string correlation_id =
+        "corr-" + std::to_string(now_ms) + "-" +
+        std::to_string(++event_counter_);
+    const std::string causation_id =
+        record_event("desktop.answer", "question_id=" + question_id,
+                     loom::platform::Severity::Info, correlation_id, "");
+    if (brain_->answer_question(question_id, answer, correlation_id,
+                                causation_id)) {
+      if (task_store_ != nullptr) {
+        tasks_ = task_store_->load_all();
+      }
+      feedback("回答已记录，并继续生成任务提案");
+      refresh_timeline_panel(true);
+    } else {
+      feedback("回答失败或问题不存在: " + question_id);
+    }
+  } else if (command == "approve") {
+    std::string task_id;
+    std::getline(input, task_id);
+    task_id = trimmed(task_id);
+    if (task_id.empty()) {
+      feedback("用法: approve <任务ID>");
+      return;
+    }
+    if (task_store_ == nullptr) {
+      feedback("任务存储不可用");
+      return;
+    }
+    loom::task::Task task;
+    if (!task_store_->load_task(task_id, task)) {
+      feedback("任务不存在: " + task_id);
+      return;
+    }
+    if (task.state == loom::task::TaskState::Approved ||
+        task.state == loom::task::TaskState::Queued ||
+        task.state == loom::task::TaskState::Running ||
+        task.state == loom::task::TaskState::Completed) {
+      feedback("任务已授权或已进入执行: " + task_id);
+      return;
+    }
+    if (task.state != loom::task::TaskState::Draft &&
+        task.state != loom::task::TaskState::Validating &&
+        task.state != loom::task::TaskState::Ready) {
+      feedback("当前状态不能授权: " +
+               std::string(loom::task::to_string(task.state)));
+      return;
+    }
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string correlation_id =
+        "corr-" + std::to_string(now_ms) + "-" +
+        std::to_string(++event_counter_);
+    auto transition = [&](loom::task::TaskState from,
+                          loom::task::TaskState to,
+                          const std::string& reason) {
+      const std::string event_id =
+          "task-approve-" + task_id + "-" + std::to_string(now_ms) + "-" +
+          std::to_string(++event_counter_);
+      return task_store_->transition_task(task_id, from, to, reason, "desktop",
+                                          event_id, correlation_id, "");
+    };
+    bool ok = true;
+    if (task.state == loom::task::TaskState::Draft) {
+      ok = transition(loom::task::TaskState::Draft,
+                      loom::task::TaskState::Validating, "user approval");
+    }
+    if (ok && task.state != loom::task::TaskState::Ready) {
+      ok = transition(loom::task::TaskState::Validating,
+                      loom::task::TaskState::Ready, "validation passed");
+    }
+    if (ok) {
+      ok = transition(loom::task::TaskState::Ready,
+                      loom::task::TaskState::Approved, "user approved");
+    }
+    if (!ok) {
+      feedback("授权失败: " + task_id);
+      return;
+    }
+    record_event("desktop.approve", "task_id=" + task_id,
+                 loom::platform::Severity::Info, correlation_id, "");
+    tasks_ = task_store_->load_all();
+    feedback("任务已授权: " + task_id + " · 可执行");
+    refresh_timeline_panel(true);
+  } else if (command == "run") {
+    if (scheduler_ == nullptr || task_store_ == nullptr) {
+      feedback("调度服务不可用");
+      return;
+    }
+    if (scheduler_running_.exchange(true)) {
+      feedback("调度任务正在后台执行");
+      return;
+    }
+    const auto tasks = task_store_->load_all();
+    bool submitted = false;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    for (const auto& task : tasks) {
+      if (task.state != loom::task::TaskState::Approved) {
+        continue;
+      }
+      loom::schedule::ExecutionRequest request;
+      request.task_id = task.task_id;
+      request.worker_name = "summary";
+      request.correlation_id =
+          "run-" + std::to_string(now_ms) + "-" + task.task_id;
+      request.causation_id = "";
+      auto worker = std::make_unique<SummaryWorker>(object_store_, task_store_);
+      if (scheduler_->submit(request, std::move(worker))) {
+        submitted = true;
+      }
+    }
+    if (!submitted) {
+      scheduler_running_.store(false);
+      feedback("没有已授权任务；请先 request 然后 approve");
+      return;
+    }
+    scheduler_finished_.store(false);
+    {
+      std::lock_guard<std::mutex> lock(scheduler_mutex_);
+      scheduler_report_.clear();
+    }
+    scheduler_thread_ = std::thread([this]() {
+      const auto report = scheduler_->run_until_idle();
+      {
+        std::lock_guard<std::mutex> lock(scheduler_mutex_);
+        scheduler_report_ = "调度完成 · completed=" +
+                            std::to_string(report.completed) +
+                            " failed=" + std::to_string(report.failed) +
+                            " recovery=" +
+                            std::to_string(report.recovery_required);
+      }
+      scheduler_finished_.store(true);
+    });
+    feedback("已提交后台调度，任务完成后时间轴会自动刷新");
+  } else if (command == "events") {
+    int count = 10;
+    input >> count;
+    count = std::max(1, std::min(50, count));
+    if (event_store_ == nullptr) {
+      feedback("事件存储不可用");
+      return;
+    }
+    std::vector<loom::platform::EventEnvelope> events;
+    event_store_->load_events(count, events);
+    std::string text;
+    for (const auto& event : events) {
+      if (!text.empty()) {
+        text += " · ";
+      }
+      text += event.event_type;
+      if (!event.correlation_id.empty()) {
+        text += "[" + event.correlation_id + "]";
+      }
+    }
+    feedback(text.empty() ? "没有事件" : text);
   } else if (command == "close" || command == "quit") {
     close_embedded_applications();
     save_profile();
@@ -3746,6 +4090,7 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
   auto last_render = begin;
   static std::chrono::steady_clock::time_point last_focus_check{};
   while (true) {
+    poll_scheduler_completion();
     apply_pending_display_change();
     // Border animation follows focus every frame, even when no application is
     // embedded (otherwise the phase would stay frozen at its last state).

@@ -136,8 +136,29 @@ void TaskStore::close() {
 }
 
 void TaskStore::emit_event(const std::string& event_type,
-                           const std::string& payload) {
-  if (sink_) {
+                           const std::string& payload,
+                           const std::string& event_id,
+                           const std::string& correlation_id,
+                           const std::string& causation_id) {
+  if (envelope_sink_) {
+    loom::platform::EventEnvelope envelope;
+    const int64_t now = now_ms();
+    envelope.event_id =
+        event_id.empty()
+            ? "task-" + event_type + "-" + std::to_string(now) + "-" +
+                  std::to_string(event_sequence_.fetch_add(1))
+            : event_id;
+    envelope.event_type = event_type;
+    envelope.schema_version = 1;
+    envelope.occurred_at_ms = now;
+    envelope.observed_at_ms = now;
+    envelope.source_id = "loom-task";
+    envelope.correlation_id = correlation_id;
+    envelope.causation_id = causation_id;
+    envelope.payload = payload;
+    envelope.severity = loom::platform::Severity::Info;
+    envelope_sink_(envelope);
+  } else if (sink_) {
     sink_(event_type, payload);
   }
 }
@@ -197,7 +218,10 @@ std::string TaskStore::next_task_id() {
   return "task-" + std::to_string(next);
 }
 
-std::string TaskStore::create_task(const Task& task, const std::string& actor) {
+std::string TaskStore::create_task(const Task& task, const std::string& actor,
+                                   const std::string& event_id,
+                                   const std::string& correlation_id,
+                                   const std::string& causation_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (db_ == nullptr) {
     return std::string();
@@ -246,13 +270,17 @@ std::string TaskStore::create_task(const Task& task, const std::string& actor) {
     return std::string();
   }
   emit_event("task.created", "task_id=" + id + " identity=" + task.identity +
-                                  " state=" + to_string(task.state));
+                                  " state=" + to_string(task.state),
+             event_id, correlation_id, causation_id);
   return id;
 }
 
 bool TaskStore::transition_task(const std::string& task_id, TaskState from,
                                  TaskState to, const std::string& reason,
-                                 const std::string& actor) {
+                                 const std::string& actor,
+                                 const std::string& event_id,
+                                 const std::string& correlation_id,
+                                 const std::string& causation_id) {
   std::unique_lock<std::mutex> lock(mutex_);
   if (db_ == nullptr) {
     return false;
@@ -326,7 +354,8 @@ bool TaskStore::transition_task(const std::string& task_id, TaskState from,
   lock.unlock();
   emit_event("task.transition", "task_id=" + task_id + " from=" +
                                     to_string(from) + " to=" + to_string(to) +
-                                    " reason=" + reason);
+                                    " reason=" + reason,
+             event_id, correlation_id, causation_id);
   // Durable checkpoint for crash recovery: every successful transition leaves
   // a checkpoint row so a restart can resume from the latest state.
   TaskCheckpoint checkpoint;

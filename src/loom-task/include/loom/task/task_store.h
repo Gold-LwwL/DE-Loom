@@ -1,19 +1,24 @@
 #pragma once
 
 #include <functional>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "loom/task/task.h"
+#include "loom/platform/event.h"
 #include "loom/platform/schema_migration.h"
 
 struct sqlite3;
 
 namespace loom::task {
 
-// Optional event sink: (event_type, payload).
+// Legacy event sink: (event_type, payload).
 using EventSink = std::function<void(const std::string&, const std::string&)>;
+// Full envelope sink used by the desktop runtime. When set, it takes
+// precedence over the legacy sink so correlation/causation are preserved.
+using EnvelopeSink = std::function<void(const loom::platform::EventEnvelope&)>;
 
 // Minimal SQLite-backed Task Engine (docs/09): persistent tasks with legal
 // state-machine transitions, history, and event emission for task lifecycle.
@@ -30,14 +35,21 @@ class TaskStore : public loom::platform::SchemaStore {
   void close();
 
   void set_event_sink(EventSink sink) { sink_ = std::move(sink); }
+  void set_envelope_sink(EnvelopeSink sink) { envelope_sink_ = std::move(sink); }
 
   // Creates a task in Draft state; emits task.created event.
   // Returns the assigned task id, or an empty string on failure.
-  std::string create_task(const Task& task, const std::string& actor);
+  std::string create_task(const Task& task, const std::string& actor,
+                          const std::string& event_id = "",
+                          const std::string& correlation_id = "",
+                          const std::string& causation_id = "");
 
   // Moves a task to a new state if the transition is legal; records history.
   bool transition_task(const std::string& task_id, TaskState from, TaskState to,
-                       const std::string& reason, const std::string& actor);
+                       const std::string& reason, const std::string& actor,
+                       const std::string& event_id = "",
+                       const std::string& correlation_id = "",
+                       const std::string& causation_id = "");
 
   bool load_task(const std::string& task_id, Task& out);
 
@@ -60,7 +72,10 @@ class TaskStore : public loom::platform::SchemaStore {
   const std::string& db_path() const { return path_; }
 
  private:
-  void emit_event(const std::string& event_type, const std::string& payload);
+  void emit_event(const std::string& event_type, const std::string& payload,
+                  const std::string& event_id = "",
+                  const std::string& correlation_id = "",
+                  const std::string& causation_id = "");
   // Closes the database handle; caller must hold mutex_.
   void close_locked();
   // Computes the next task id; caller must hold mutex_.
@@ -70,6 +85,8 @@ class TaskStore : public loom::platform::SchemaStore {
 
   sqlite3* db_ = nullptr;
   EventSink sink_;
+  EnvelopeSink envelope_sink_;
+  std::atomic<uint64_t> event_sequence_{0};
   mutable std::mutex mutex_;
 };
 

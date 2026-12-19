@@ -4,6 +4,7 @@ find_package(Threads REQUIRED)
 add_library(loom-desktop-core STATIC
   src/desktop.cc
   src/bootstrap.cc
+  src/session_runtime.cc
   src/config.cc
   src/embedding_policy.cc
   src/input_method.cc
@@ -24,4 +25,7 @@ target_link_libraries(loom-desktop-core PUBLIC
   loom-object
   loom-task
   loom-interaction
+  loom-brain-core
+  loom-schedule
+  loom-runtime
 )

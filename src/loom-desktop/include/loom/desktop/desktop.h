@@ -31,6 +31,7 @@
 
 namespace loom::platform {
 class EventStore;
+class QuestionStore;
 }
 
 namespace loom::object {
@@ -41,8 +42,18 @@ namespace loom::task {
 class TaskStore;
 }
 
+namespace loom::brain {
+class Brain;
+class StateCollector;
+}
+
+namespace loom::schedule {
+class Scheduler;
+}
+
 namespace loom::interaction {
 class ShortcutRegistry;
+class OperationEngine;
 }
 
 namespace loom::desktop {
@@ -126,6 +137,17 @@ class LoomDesktop {
   // read the bootstrap-owned object and task stores. nullptr is valid.
   void set_content_stores(loom::object::ObjectStore* objects,
                           loom::task::TaskStore* tasks);
+
+  // Task services owned by SessionRuntime. The desktop never owns or closes
+  // these pointers; passing nullptr keeps the desktop usable in tests.
+  void set_task_services(loom::brain::Brain* brain,
+                         loom::schedule::Scheduler* scheduler,
+                         loom::interaction::OperationEngine* operations,
+                         loom::platform::QuestionStore* questions);
+
+  // Executes one command through the same path as command mode. Intended for
+  // integration tests and programmatic desktop control.
+  void execute_command(const std::string& line);
 
   // Workspace root used by the refresh shortcut (F4) to rescan objects.
   void set_workspace_root(const std::string& root);
@@ -261,9 +283,13 @@ class LoomDesktop {
   void exec_command(const std::string& line);
   void reload_content();
   void apply_theme(int theme);
-  void record_event(const std::string& type, const std::string& payload,
-                    loom::platform::Severity severity =
-                        loom::platform::Severity::Info);
+  std::string record_event(const std::string& type, const std::string& payload,
+                           loom::platform::Severity severity =
+                               loom::platform::Severity::Info,
+                           const std::string& correlation_id = "",
+                           const std::string& causation_id = "");
+  void poll_scheduler_completion();
+  void stop_scheduler();
   void apply_color_overrides();
   void apply_font_size();
   void save_profile();
@@ -399,6 +425,10 @@ class LoomDesktop {
   // Region content sources and the bounded workspace scan root.
   loom::object::ObjectStore* object_store_ = nullptr;
   loom::task::TaskStore* task_store_ = nullptr;
+  loom::brain::Brain* brain_ = nullptr;
+  loom::schedule::Scheduler* scheduler_ = nullptr;
+  loom::interaction::OperationEngine* operations_ = nullptr;
+  loom::platform::QuestionStore* question_store_ = nullptr;
   std::string workspace_root_;
   std::vector<loom::object::Object> objects_;
   std::vector<loom::task::Task> tasks_;
@@ -420,6 +450,11 @@ class LoomDesktop {
   uint64_t event_counter_ = 0;
   std::vector<LaunchBox> boxes_;
   std::string profile_path_;
+  std::thread scheduler_thread_;
+  std::atomic<bool> scheduler_running_{false};
+  std::atomic<bool> scheduler_finished_{false};
+  std::mutex scheduler_mutex_;
+  std::string scheduler_report_;
 };
 
 }  // namespace loom::desktop

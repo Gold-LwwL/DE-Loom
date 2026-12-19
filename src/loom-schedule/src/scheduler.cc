@@ -4,6 +4,8 @@
 #include <chrono>
 #include <utility>
 
+#include "loom/platform/event_store.h"
+
 namespace loom::schedule {
 
 namespace {
@@ -14,8 +16,9 @@ int64_t now_ms() {
 }
 }  // namespace
 
-Scheduler::Scheduler(task::TaskStore& tasks, int cpu_budget)
-    : tasks_(tasks), pool_(cpu_budget) {}
+Scheduler::Scheduler(task::TaskStore& tasks, int cpu_budget,
+                     loom::platform::EventStore* events)
+    : tasks_(tasks), events_(events), pool_(cpu_budget) {}
 
 Scheduler::~Scheduler() = default;
 
@@ -30,10 +33,21 @@ bool Scheduler::transition(Entry& entry, task::TaskState to,
   if (!task::is_valid_transition(entry.state, to)) {
     return false;
   }
+  const std::string event_id =
+      "task-transition-" + entry.request.task_id + "-" +
+      std::to_string(now_ms()) + "-" +
+      std::to_string(event_sequence_.fetch_add(1));
   if (!tasks_.transition_task(entry.request.task_id, entry.state, to, reason,
-                              "scheduler")) {
+                              "scheduler", event_id,
+                              entry.request.correlation_id,
+                              entry.request.causation_id)) {
     return false;
   }
+  emit_event("scheduler.transition",
+             "task_id=" + entry.request.task_id + " from=" +
+                 task::to_string(entry.state) + " to=" + task::to_string(to) +
+                 " reason=" + reason,
+             entry.request.correlation_id, entry.request.causation_id);
   entry.state = to;
   return true;
 }
@@ -62,7 +76,14 @@ bool Scheduler::submit(ExecutionRequest request, std::unique_ptr<Worker> worker)
   entry.worker = std::move(worker);
   entry.hooks = std::make_shared<Hooks>();
   entry.state = existing.state;
-  entries_[entry.request.task_id] = std::move(entry);
+  const std::string task_id = entry.request.task_id;
+  const std::string worker_name = entry.request.worker_name;
+  const std::string correlation_id = entry.request.correlation_id;
+  const std::string causation_id = entry.request.causation_id;
+  entries_[task_id] = std::move(entry);
+  emit_event("scheduler.submitted",
+             "task_id=" + task_id + " worker=" + worker_name, correlation_id,
+             causation_id);
   return true;
 }
 
@@ -80,11 +101,23 @@ void Scheduler::apply_result(Entry& entry) {
   }
   if (entry.result.ok) {
     transition(entry, task::TaskState::Completed, "execution completed");
+    emit_event("scheduler.completed",
+               "task_id=" + entry.request.task_id + " output=" +
+                   entry.result.output,
+               entry.request.correlation_id, entry.request.causation_id);
   } else if (entry.result.side_effects_uncertain) {
     transition(entry, task::TaskState::RecoveryRequired,
                "uncertain external side effects");
+    emit_event("scheduler.recovery_required",
+               "task_id=" + entry.request.task_id + " error=" +
+                   entry.result.error,
+               entry.request.correlation_id, entry.request.causation_id);
   } else {
     transition(entry, task::TaskState::Failed, entry.result.error);
+    emit_event("scheduler.failed",
+               "task_id=" + entry.request.task_id + " error=" +
+                   entry.result.error,
+               entry.request.correlation_id, entry.request.causation_id);
   }
 }
 
@@ -109,11 +142,12 @@ Scheduler::RunReport Scheduler::run_until_idle() {
         if (entry.state == task::TaskState::Validating) {
           transition(entry, task::TaskState::Ready, "validated");
         }
-        if (entry.state == task::TaskState::Ready) {
-          transition(entry, task::TaskState::Approved, "auto-approved");
-        }
         if (entry.state == task::TaskState::Approved) {
           transition(entry, task::TaskState::Queued, "queued");
+          emit_event("scheduler.queued",
+                     "task_id=" + entry.request.task_id,
+                     entry.request.correlation_id,
+                     entry.request.causation_id);
         }
 
         if (entry.state == task::TaskState::Queued &&
@@ -122,22 +156,30 @@ Scheduler::RunReport Scheduler::run_until_idle() {
             continue;
           }
           entry.started_at_ms = now_ms();
+          emit_event("scheduler.running",
+                     "task_id=" + entry.request.task_id,
+                     entry.request.correlation_id,
+                     entry.request.causation_id);
 
           auto hooks = entry.hooks;
-          WorkerContext context;
-          context.report_progress = [hooks](int progress) {
+          auto context = std::make_shared<WorkerContext>();
+          context->report_progress = [hooks](int progress) {
             std::lock_guard<std::mutex> hook_lock(hooks->mutex);
             hooks->progress = progress;
           };
-          context.checkpoint = [hooks](const std::string& note) {
+          context->checkpoint = [hooks](const std::string& note) {
             std::lock_guard<std::mutex> hook_lock(hooks->mutex);
             hooks->checkpoints.push_back(note);
           };
+          const std::string correlation_id = entry.request.correlation_id;
+          const std::string causation_id = entry.request.causation_id;
+          context->started = [this, id, correlation_id, causation_id]() {
+            emit_event("worker.started", "task_id=" + id, correlation_id,
+                       causation_id);
+          };
           // Capture the worker before moving it into the pool.
           std::unique_ptr<Worker> worker = std::move(entry.worker);
-          // Wrap the worker so the scheduler-provided context hooks are used.
-          (void)context;
-          futures.push_back(pool_.submit(std::move(worker)));
+          futures.push_back(pool_.submit(std::move(worker), context));
           future_ids.push_back(id);
         }
       }
@@ -155,6 +197,12 @@ Scheduler::RunReport Scheduler::run_until_idle() {
         continue;
       }
       it->second.result = std::move(result);
+      emit_event("worker.completed",
+                 "task_id=" + future_ids[i] + " ok=" +
+                     std::to_string(it->second.result.ok ? 1 : 0) +
+                     " output=" + it->second.result.output,
+                 it->second.request.correlation_id,
+                 it->second.request.causation_id);
       apply_result(it->second);
     }
   }
@@ -174,6 +222,28 @@ Scheduler::RunReport Scheduler::run_until_idle() {
     }
   }
   return report;
+}
+
+void Scheduler::emit_event(const std::string& type, const std::string& payload,
+                           const std::string& correlation_id,
+                           const std::string& causation_id) {
+  if (events_ == nullptr) {
+    return;
+  }
+  loom::platform::EventEnvelope envelope;
+  const int64_t now = now_ms();
+  envelope.event_id = "scheduler-" + type + "-" + std::to_string(now) + "-" +
+                      std::to_string(event_sequence_.fetch_add(1));
+  envelope.event_type = type;
+  envelope.schema_version = 1;
+  envelope.occurred_at_ms = now;
+  envelope.observed_at_ms = now;
+  envelope.source_id = "loom-scheduler";
+  envelope.correlation_id = correlation_id;
+  envelope.causation_id = causation_id;
+  envelope.payload = payload;
+  envelope.severity = loom::platform::Severity::Info;
+  events_->add_event(envelope);
 }
 
 Scheduler::RunReport Scheduler::recover() {

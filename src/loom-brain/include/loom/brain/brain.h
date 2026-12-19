@@ -49,11 +49,15 @@ class Brain {
 
   // Submits a user request: parse -> Operation Engine validation -> rule
   // decision -> task proposal (Draft) or durable user question.
-  SubmitResult submit_request(const std::string& text);
+  SubmitResult submit_request(const std::string& text,
+                              const std::string& correlation_id = "",
+                              const std::string& causation_id = "");
 
   // Records an answer; continues flow by re-parsing the answer as a
   // business request to create a task proposal.
-  bool answer_question(const std::string& question_id, const std::string& answer);
+  bool answer_question(const std::string& question_id, const std::string& answer,
+                       const std::string& correlation_id = "",
+                       const std::string& causation_id = "");
 
   // Model consultation (suggestion only; never executes commands).
   // Returns the model response body, or "" when unavailable/disabled.
@@ -72,7 +76,9 @@ class Brain {
   RecoveryReport recover();
 
  private:
-  void persist(const std::string& event_type, const std::string& payload);
+  std::string persist(const std::string& event_type, const std::string& payload,
+                      const std::string& correlation_id = "",
+                      const std::string& causation_id = "");
 
   platform::EventStore* events_ = nullptr;
   platform::QuestionStore* questions_ = nullptr;

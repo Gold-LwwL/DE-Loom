@@ -100,9 +100,12 @@ void Brain::stop_patrol() {
   }
 }
 
-void Brain::persist(const std::string& event_type, const std::string& payload) {
+std::string Brain::persist(const std::string& event_type,
+                           const std::string& payload,
+                           const std::string& correlation_id,
+                           const std::string& causation_id) {
   if (events_ == nullptr) {
-    return;
+    return std::string();
   }
   loom::platform::EventEnvelope envelope;
   const int64_t now = wall_clock_ms();
@@ -112,12 +115,17 @@ void Brain::persist(const std::string& event_type, const std::string& payload) {
   envelope.occurred_at_ms = now;
   envelope.observed_at_ms = now;
   envelope.source_id = "loom-brain";
+  envelope.correlation_id = correlation_id;
+  envelope.causation_id = causation_id;
   envelope.payload = payload;
   envelope.severity = loom::platform::Severity::Info;
   events_->add_event(envelope);
+  return envelope.event_id;
 }
 
-SubmitResult Brain::submit_request(const std::string& text) {
+SubmitResult Brain::submit_request(const std::string& text,
+                                   const std::string& correlation_id,
+                                   const std::string& causation_id) {
   SubmitResult result;
   if (events_ == nullptr || tasks_ == nullptr || questions_ == nullptr ||
       engine_ == nullptr || collector_ == nullptr) {
@@ -132,6 +140,10 @@ SubmitResult Brain::submit_request(const std::string& text) {
     result.detail = parsed.error;
     return result;
   }
+
+  const std::string request_event_id =
+      persist("brain.request.received", "request=" + text, correlation_id,
+              causation_id);
 
   // Only known operation types go through the engine; unknown types fall to
   // the decision step so the user can be asked to clarify.
@@ -155,14 +167,21 @@ SubmitResult Brain::submit_request(const std::string& text) {
                       join_targets(parsed.operation.targets);
     task.priority = "normal";
     task.state = task::TaskState::Draft;
-    const std::string id = tasks_->create_task(task, "brain");
+    const std::string task_created_event_id =
+        "task-created-" + tasks_->next_task_id() + "-" +
+        std::to_string(event_sequence_.fetch_add(1));
+    const std::string id = tasks_->create_task(
+        task, "brain", task_created_event_id, correlation_id,
+        request_event_id);
     if (id.empty()) {
       result.status = "proposal_failed";
       result.detail = "task creation failed";
       return result;
     }
     collector_->snapshot();  // keep collector state fresh
-    persist("task.proposed", "task_id=" + id + " identity=" + task.identity);
+    persist("brain.task.proposed",
+            "task_id=" + id + " identity=" + task.identity, correlation_id,
+            task_created_event_id);
     result.status = "proposed";
     result.task_id = id;
     result.detail = decision.reason;
@@ -172,7 +191,8 @@ SubmitResult Brain::submit_request(const std::string& text) {
       const std::string query = decision_.consult_query(parsed);
       const std::string response = consult(query);
       persist("model.gateway.suggestion",
-              "query=" + query + " response=" + response);
+              "query=" + query + " response=" + response, correlation_id,
+              request_event_id);
     }
     return result;
   }
@@ -182,7 +202,8 @@ SubmitResult Brain::submit_request(const std::string& text) {
     const std::string query = decision_.consult_query(parsed);
     const std::string response = consult(query);
     persist("model.gateway.suggestion",
-            "query=" + query + " response=" + response);
+            "query=" + query + " response=" + response, correlation_id,
+            request_event_id);
   }
 
   platform::UserQuestion question = decision.question;
@@ -193,22 +214,29 @@ SubmitResult Brain::submit_request(const std::string& text) {
     result.detail = "question creation failed";
     return result;
   }
-  persist("user.question.created",
-          "question_id=" + question.question_id + " context=" +
-              question.context_id);
+  const std::string question_event_id = persist(
+      "user.question.created",
+      "question_id=" + question.question_id + " context=" +
+          question.context_id,
+      correlation_id, request_event_id);
   result.status = "asked";
   result.question_id = question.question_id;
   result.detail = decision.reason;
+  (void)question_event_id;
   return result;
 }
 
 bool Brain::answer_question(const std::string& question_id,
-                            const std::string& answer) {
+                            const std::string& answer,
+                            const std::string& correlation_id,
+                            const std::string& causation_id) {
   if (questions_ == nullptr || !questions_->answer(question_id, answer)) {
     return false;
   }
-  persist("user.question.answered",
-          "question_id=" + question_id + " answer=" + answer);
+  const std::string answer_event_id = persist(
+      "user.question.answered",
+      "question_id=" + question_id + " answer=" + answer, correlation_id,
+      causation_id);
 
   // Continue flow: re-parse the answer as a business request to create a
   // task proposal.
@@ -223,9 +251,16 @@ bool Brain::answer_question(const std::string& question_id,
                       join_targets(parsed.operation.targets);
     task.priority = "normal";
     task.state = task::TaskState::Draft;
-    const std::string id = tasks_->create_task(task, "brain-after-answer");
+    const std::string task_created_event_id =
+        "task-created-" + tasks_->next_task_id() + "-" +
+        std::to_string(event_sequence_.fetch_add(1));
+    const std::string id = tasks_->create_task(
+        task, "brain-after-answer", task_created_event_id, correlation_id,
+        answer_event_id);
     if (!id.empty()) {
-      persist("task.proposed", "task_id=" + id + " identity=" + task.identity);
+      persist("brain.task.proposed",
+              "task_id=" + id + " identity=" + task.identity, correlation_id,
+              task_created_event_id);
       return true;
     }
   }

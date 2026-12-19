@@ -1,10 +1,9 @@
 #include "loom/desktop/bootstrap.h"
+#include "loom/desktop/session_runtime.h"
 
 #include "loom/desktop/input_method.h"
 
-#include "loom/object/object_store.h"
 #include "loom/object/scanner.h"
-#include "loom/task/task_store.h"
 
 #include <X11/Xutil.h>
 
@@ -82,54 +81,13 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
   const InputMethodStatus im = InputMethod::prepare_environment();
   logging.info("input method: " + im.summary);
 
-  // SQLite stores (events + questions). Failure is fatal per P1 acceptance
-  // (persistence must exist for diagnostics/recovery).
-  loom::platform::EventStore events;
-  loom::platform::QuestionStore questions;
-  loom::object::ObjectStore objects;
-  loom::task::TaskStore tasks;
   std::string store_dir = log_dir + "/state";
   store_dir = expand_tilde(store_dir);
-  // Create the storage directory if needed; existing paths (file, dir) are
-  // tolerated by create_directories.
-  std::error_code ec;
-  std::filesystem::create_directories(store_dir, ec);
-  if (ec) {
-    logging.warn(std::string("cannot create storage dir ") + store_dir + ": " + ec.message());
-  }
-  if (!events.open(store_dir + "/loom-events.db")) {
-    logging.error("event store open failed");
+  SessionRuntime session;
+  std::string session_error;
+  if (!session.start(store_dir, &session_error)) {
+    logging.error("session runtime start failed: " + session_error);
     return 2;
-  }
-  if (!questions.open(store_dir + "/loom-questions.db")) {
-    logging.error("question store open failed");
-    events.close();
-    return 2;
-  }
-  // Desktop regions read the same object/task stores; failures degrade to
-  // empty panels instead of blocking the session.
-  if (!objects.open(store_dir + "/loom-objects.db")) {
-    logging.warn("object store open failed; navigation stays empty");
-  }
-  if (!tasks.open(store_dir + "/loom-tasks.db")) {
-    logging.warn("task store open failed; timeline shows events only");
-  } else {
-    tasks.set_event_sink([&events](const std::string& type,
-                                   const std::string& payload) {
-      loom::platform::EventEnvelope envelope;
-      const auto now_ms =
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::system_clock::now().time_since_epoch())
-              .count();
-      envelope.event_id = "task-" + type + "-" + std::to_string(now_ms);
-      envelope.event_type = "task." + type;
-      envelope.schema_version = 1;
-      envelope.occurred_at_ms = now_ms;
-      envelope.observed_at_ms = now_ms;
-      envelope.source_id = "loom-task";
-      envelope.payload = payload;
-      events.add_event(envelope);
-    });
   }
 
   // Font check: verify the X font server is reachable with a standard font.
@@ -179,15 +137,17 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
       std::vector<loom::object::Object> scanned = report.objects;
       std::vector<loom::object::ScanError> errors = report.errors;
       std::vector<std::string> notes = report.notes;
-      objects.apply_objects(scanned, errors, notes);
+      session.objects()->apply_objects(scanned, errors, notes);
       logging.info("workspace scan " + scan_root + ": objects=" +
                    std::to_string(scanned.size()) + " errors=" +
                    std::to_string(errors.size()));
     }
     // ADR-0008: the timeline region reads the same SQLite event store that
     // the rest of the session uses; the desktop never owns it.
-    desktop.set_event_store(&events);
-    desktop.set_content_stores(&objects, &tasks);
+    desktop.set_event_store(session.events());
+    desktop.set_content_stores(session.objects(), session.tasks());
+    desktop.set_task_services(session.brain(), session.scheduler(),
+                              session.operations(), session.questions());
     desktop.set_workspace_root(scan_root);
     desktop.create_layout();
     desktop.init_graphics();
@@ -208,7 +168,7 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
       started.observed_at_ms = now_ms;
       started.source_id = "loom-desktop";
       started.payload = "{}";
-      if (events.add_event(started)) {
+      if (session.events()->add_event(started)) {
         logging.info("event store: desktop start recorded");
       } else {
         logging.warn("event store: failed to record desktop start");
@@ -223,18 +183,12 @@ int SessionBootstrap::run(const DesktopConfig& config, int close_after_ms) {
     if (closed) {
       logging.info("frame stats: " + std::string(desktop.frame_stats_summary()));
     }
-    events.close();
-    questions.close();
-    objects.close();
-    tasks.close();
+    session.stop();
     logging.info("clean exit" + std::string(closed ? "" : " (error)"));
     return closed ? 0 : 1;
   } catch (const std::exception& error) {
     logging.error(std::string("bootstrap exception: ") + error.what());
-    events.close();
-    questions.close();
-    objects.close();
-    tasks.close();
+    session.stop();
     return 2;
   }
 }
