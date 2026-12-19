@@ -1,6 +1,10 @@
 #include "loom/desktop/desktop.h"
 #include "loom/desktop/session_runtime.h"
 
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +24,59 @@ bool task_completed(loom::task::TaskStore* tasks, const std::string& id) {
   loom::task::Task task;
   return tasks != nullptr && tasks->load_task(id, task) &&
          task.state == loom::task::TaskState::Completed;
+}
+
+void send_key(Display* dpy, Window window, KeySym keysym,
+              unsigned int state = 0) {
+  XKeyEvent event{};
+  event.type = KeyPress;
+  event.display = dpy;
+  event.window = window;
+  event.root = DefaultRootWindow(dpy);
+  event.subwindow = None;
+  event.time = CurrentTime;
+  event.x = 1;
+  event.y = 1;
+  event.x_root = 1;
+  event.y_root = 1;
+  event.same_screen = True;
+  event.keycode = XKeysymToKeycode(dpy, keysym);
+  event.state = state;
+  XSendEvent(dpy, window, True, KeyPressMask,
+             reinterpret_cast<XEvent*>(&event));
+  XFlush(dpy);
+}
+
+void send_text(Display* dpy, Window window, const std::string& text) {
+  for (char character : text) {
+    KeySym keysym = XK_VoidSymbol;
+    unsigned int state = 0;
+    if (character >= 'a' && character <= 'z') {
+      keysym = static_cast<KeySym>(XK_a + (character - 'a'));
+    } else if (character >= 'A' && character <= 'Z') {
+      keysym = static_cast<KeySym>(XK_A + (character - 'A'));
+      state = ShiftMask;
+    } else if (character >= '0' && character <= '9') {
+      keysym = static_cast<KeySym>(XK_0 + (character - '0'));
+    } else if (character == ' ') {
+      keysym = XK_space;
+    } else if (character == '-') {
+      keysym = XK_minus;
+    } else if (character == '_') {
+      keysym = XK_minus;
+      state = ShiftMask;
+    } else if (character == '/') {
+      keysym = XK_slash;
+    } else if (character == '.') {
+      keysym = XK_period;
+    } else if (character == ':') {
+      keysym = XK_semicolon;
+      state = ShiftMask;
+    }
+    if (keysym != XK_VoidSymbol) {
+      send_key(dpy, window, keysym, state);
+    }
+  }
 }
 
 }  // namespace
@@ -52,17 +109,30 @@ int main() {
                               session.operations(), session.questions());
     desktop.set_workspace_root("/tmp");
     desktop.create_layout();
-    desktop.init_graphics();
 
-    desktop.execute_command("request open task t1");
+    Display* dpy = desktop.display_conn()->display();
+    const Window main_window = desktop.main_window_id();
+    send_key(dpy, main_window, XK_F1);
+    desktop.pump_until_close(50);
+    send_text(dpy, main_window, "request open task t1");
+    send_key(dpy, main_window, XK_Return);
+    desktop.pump_until_close(50);
     std::vector<loom::task::Task> tasks = session.tasks()->load_all();
     if (tasks.empty()) {
       std::printf("test_desktop_e2e: request did not create a task\n");
       return 1;
     }
     const std::string task_id = tasks.front().task_id;
-    desktop.execute_command("approve " + task_id);
-    desktop.execute_command("run");
+    send_key(dpy, main_window, XK_F1);
+    desktop.pump_until_close(50);
+    send_text(dpy, main_window, "approve " + task_id);
+    send_key(dpy, main_window, XK_Return);
+    desktop.pump_until_close(50);
+    send_key(dpy, main_window, XK_F1);
+    desktop.pump_until_close(50);
+    send_text(dpy, main_window, "run");
+    send_key(dpy, main_window, XK_Return);
+    desktop.pump_until_close(50);
 
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(5);

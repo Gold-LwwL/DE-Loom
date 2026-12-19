@@ -16,6 +16,7 @@ enum class TaskState {
   Running,
   Completed,
   Failed,
+  Timeout,
   Paused,
   Blocked,
   Cancelled,

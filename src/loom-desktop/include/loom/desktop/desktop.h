@@ -149,6 +149,9 @@ class LoomDesktop {
   // integration tests and programmatic desktop control.
   void execute_command(const std::string& line);
 
+  // Main desktop window id, exposed for real-X11 command-mode tests.
+  Window main_window_id() const { return main_window_id_; }
+
   // Workspace root used by the refresh shortcut (F4) to rescan objects.
   void set_workspace_root(const std::string& root);
   const std::string& workspace_root() const { return workspace_root_; }
@@ -281,6 +284,7 @@ class LoomDesktop {
   void close_help();
   void update_command_hud();
   void exec_command(const std::string& line);
+  void run_desktop_command(const std::string& line);
   void reload_content();
   void apply_theme(int theme);
   std::string record_event(const std::string& type, const std::string& payload,
@@ -297,6 +301,8 @@ class LoomDesktop {
   void handle_desktop_key(XEvent& event);
   void install_shortcut_grabs();
   void rescan_workspace();
+  void select_relative_object(int delta);
+  int selected_object_index() const;
   int spatial_panel_for_window(Window window) const;
 
   x11::DisplayConnection display_;
@@ -432,7 +438,7 @@ class LoomDesktop {
   std::string workspace_root_;
   std::vector<loom::object::Object> objects_;
   std::vector<loom::task::Task> tasks_;
-  int selected_object_ = -1;
+  std::string selected_object_id_;
   std::unique_ptr<loom::interaction::ShortcutRegistry> shortcuts_;
   std::chrono::steady_clock::time_point last_overview_refresh_;
   std::string header_message_;

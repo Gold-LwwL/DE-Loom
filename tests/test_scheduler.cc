@@ -152,7 +152,7 @@ int test_state_persistence_and_recovery() {
   const std::string id = create_task(fx.tasks, "persist");
   approve_task(fx.tasks, id);
 
-  loom::schedule::Scheduler sched(fx.tasks, 1);
+  loom::schedule::Scheduler sched(fx.tasks, 1, &fx.events);
   loom::schedule::ExecutionRequest req;
   req.task_id = id;
   req.worker_name = "persist";
@@ -220,6 +220,65 @@ int test_timeline_and_gpu() {
   return ok;
 }
 
+int test_cancel_and_timeout() {
+  Fixture fx;
+  loom::schedule::Scheduler sched(fx.tasks, 1, &fx.events);
+
+  const std::string cancelled_id = create_task(fx.tasks, "cancel");
+  approve_task(fx.tasks, cancelled_id);
+  loom::schedule::ExecutionRequest cancel_req;
+  cancel_req.task_id = cancelled_id;
+  cancel_req.worker_name = "cancel";
+  sched.submit(cancel_req, std::make_unique<LambdaWorker>(
+                               "cancel", [](loom::schedule::WorkerContext&) {
+                                 return loom::schedule::WorkerResult{true, "ok"};
+                               }));
+  const bool cancelled = sched.cancel(cancelled_id);
+  sched.run_until_idle();
+  loom::task::Task cancelled_task;
+  fx.tasks.load_task(cancelled_id, cancelled_task);
+
+  const std::string timeout_id = create_task(fx.tasks, "timeout");
+  approve_task(fx.tasks, timeout_id);
+  loom::schedule::ExecutionRequest timeout_req;
+  timeout_req.task_id = timeout_id;
+  timeout_req.worker_name = "timeout";
+  timeout_req.timeout_ms = 50;
+  sched.submit(timeout_req, std::make_unique<LambdaWorker>(
+                                "timeout", [](loom::schedule::WorkerContext& ctx) {
+                                  for (int i = 0; i < 100; ++i) {
+                                    if (ctx.cancelled.load()) {
+                                      return loom::schedule::WorkerResult{
+                                          false, "", "cancelled", false};
+                                    }
+                                    std::this_thread::sleep_for(
+                                        std::chrono::milliseconds(10));
+                                  }
+                                  return loom::schedule::WorkerResult{true, "ok"};
+                                }));
+  const auto report = sched.run_until_idle();
+  loom::task::Task timeout_task;
+  fx.tasks.load_task(timeout_id, timeout_task);
+
+  std::vector<loom::platform::EventEnvelope> events;
+  fx.events.load_events(100, events);
+  bool has_cancel_event = false;
+  bool has_timeout_event = false;
+  for (const auto& event : events) {
+    has_cancel_event = has_cancel_event || event.event_type == "scheduler.cancelled";
+    has_timeout_event = has_timeout_event || event.event_type == "scheduler.timeout";
+  }
+  const bool ok = cancelled &&
+                  cancelled_task.state == loom::task::TaskState::Cancelled &&
+                  timeout_task.state == loom::task::TaskState::Timeout &&
+                  report.timeout == 1 && has_cancel_event && has_timeout_event;
+  std::printf("cancel/timeout: cancelled=%d timeout=%d events=%d/%d\n",
+              (int)cancelled_task.state, (int)timeout_task.state,
+              (int)has_cancel_event, (int)has_timeout_event);
+  std::printf("test_cancel_and_timeout: %s\n", ok ? "PASS" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -228,5 +287,6 @@ int main() {
   if (!test_parallel_and_dependencies()) rc = 1;
   if (!test_state_persistence_and_recovery()) rc = 1;
   if (!test_timeline_and_gpu()) rc = 1;
+  if (!test_cancel_and_timeout()) rc = 1;
   return rc;
 }

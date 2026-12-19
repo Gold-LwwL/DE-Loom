@@ -56,19 +56,29 @@ bool OperationEngine::has_handler(const std::string& operation_type) const {
 }
 
 OperationResult OperationEngine::execute(const Operation& op) {
-  std::lock_guard<std::mutex> lock(mutex_);
   const std::string key = op.idempotency_key.empty()
                              ? op.operation_id + ":" + op.type
                              : op.idempotency_key;
-  if (!key.empty() && idempotency_store_.count(key) > 0) {
-    return OperationResult::denied("idempotent operation already executed");
+  OperationHandler handler;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!key.empty() && idempotency_store_.count(key) > 0) {
+      return OperationResult::denied("idempotent operation already executed");
+    }
+    const auto it = handlers_.find(op.type);
+    if (it == handlers_.end()) {
+      return OperationResult::denied("no handler for operation type '" + op.type + "'");
+    }
+    handler = it->second;
   }
-  if (handlers_.count(op.type) == 0) {
-    return OperationResult::denied("no handler for operation type '" + op.type + "'");
-  }
-  auto result = handlers_[op.type].action(op);
-  if (key.empty() || idempotency_store_.count(key) == 0) {
-    idempotency_store_[key] = op.operation_id;
+  // Run user handlers outside the engine lock: handlers may re-enter the
+  // engine (for example through Brain request validation).
+  auto result = handler.action(op);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!key.empty() && idempotency_store_.count(key) == 0) {
+      idempotency_store_[key] = op.operation_id;
+    }
   }
   const std::string status = result.status == "accepted" ? "accepted" : "produced";
   return result;

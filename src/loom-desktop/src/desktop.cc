@@ -14,6 +14,7 @@
 #include "loom/object/scanner.h"
 #include "loom/task/task_store.h"
 #include "loom/brain/brain.h"
+#include "loom/interaction/command_parser.h"
 #include "loom/interaction/operation.h"
 #include "loom/interaction/shortcuts.h"
 #include "loom/schedule/scheduler.h"
@@ -1107,6 +1108,7 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
       case loom::task::TaskState::Running:
       case loom::task::TaskState::Completed:
       case loom::task::TaskState::Failed:
+      case loom::task::TaskState::Timeout:
       case loom::task::TaskState::Cancelled: {
         const double norm = time_to_norm(task.updated_at_ms);
         if (norm >= 0.0 && norm <= 1.0) {
@@ -1410,11 +1412,44 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
 
 void LoomDesktop::handle_spatial_event(XEvent& event) {
   const int panel_index = spatial_panel_for_window(event.xany.window);
-  if (panel_index != kTimelineIndex) {
+  if (panel_index < 0 ||
+      panel_index >= static_cast<int>(spatial_panels_.size())) {
     return;
   }
-  SpatialPanelState& panel = spatial_panels_[kTimelineIndex];
+  SpatialPanelState& panel = spatial_panels_[panel_index];
   if (!panel.enabled || panel.renderer == nullptr) {
+    return;
+  }
+  if (panel_index != kTimelineIndex) {
+    if (event.type != ButtonRelease || event.xbutton.button != Button1) {
+      return;
+    }
+    XWindowAttributes attrs = {};
+    if (XGetWindowAttributes(display_.display(), event.xany.window, &attrs) == 0 ||
+        attrs.width <= 0 || attrs.height <= 0) {
+      return;
+    }
+    const float ndc_x =
+        2.0f * static_cast<float>(event.xbutton.x) / attrs.width - 1.0f;
+    const float ndc_y =
+        1.0f - 2.0f * static_cast<float>(event.xbutton.y) / attrs.height;
+    std::string picked_id;
+    if (!panel.renderer->pick_node_in(panel.camera, panel.scene, ndc_x, ndc_y,
+                                      picked_id) ||
+        picked_id.empty() || picked_id == "app" || picked_id == "sel") {
+      return;
+    }
+    if (operations_ == nullptr) {
+      return;
+    }
+    loom::interaction::Operation op;
+    op.type = "select_object";
+    op.origin = loom::interaction::OperationOrigin::Mouse;
+    op.operation_id =
+        "select-object-" + std::to_string(++event_counter_);
+    op.idempotency_key = op.operation_id;
+    op.params["object_id"] = picked_id;
+    operations_->execute(op);
     return;
   }
 
@@ -1425,17 +1460,17 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
 
   if (event.type == ButtonPress) {
     if (event.xbutton.button == Button4 || event.xbutton.button == Button5) {
-      const double factor =
-          event.xbutton.button == Button4 ? 0.8 : 1.25;
-      int64_t window_ms = static_cast<int64_t>(timeline_.window_ms * factor);
-      if (window_ms < kTimelineMinWindowMs) {
-        window_ms = kTimelineMinWindowMs;
+      if (operations_ == nullptr) {
+        return;
       }
-      if (window_ms > kTimelineMaxWindowMs) {
-        window_ms = kTimelineMaxWindowMs;
-      }
-      timeline_.window_ms = window_ms;
-      refresh_timeline_panel(true);
+      loom::interaction::Operation op;
+      op.type = "timeline_zoom";
+      op.origin = loom::interaction::OperationOrigin::Mouse;
+      op.operation_id = "timeline-zoom-" + std::to_string(++event_counter_);
+      op.idempotency_key = op.operation_id;
+      op.params["factor"] =
+          event.xbutton.button == Button4 ? "0.8" : "1.25";
+      operations_->execute(op);
     } else if (event.xbutton.button == Button1) {
       timeline_.dragging = true;
       timeline_.moved = false;
@@ -1494,11 +1529,25 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
       }
       if (best < timeline_.marks.size() &&
           best < timeline_.events.size()) {
-        timeline_.selected_event_id = timeline_.events[best].event_id;
-      } else {
-        timeline_.selected_event_id.clear();
+        if (operations_ != nullptr) {
+          loom::interaction::Operation op;
+          op.type = "timeline_select";
+          op.origin = loom::interaction::OperationOrigin::Mouse;
+          op.operation_id =
+              "timeline-select-" + std::to_string(++event_counter_);
+          op.idempotency_key = op.operation_id;
+          op.params["event_id"] = timeline_.events[best].event_id;
+          operations_->execute(op);
+        }
+      } else if (operations_ != nullptr) {
+        loom::interaction::Operation op;
+        op.type = "timeline_select";
+        op.origin = loom::interaction::OperationOrigin::Mouse;
+        op.operation_id = "timeline-select-" + std::to_string(++event_counter_);
+        op.idempotency_key = op.operation_id;
+        op.params["event_id"] = "";
+        operations_->execute(op);
       }
-      update_timeline_hud();
     }
     return;
   }
@@ -1509,26 +1558,49 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
                   nullptr, nullptr);
     const char key = buffer[0];
     if (key == 'r' || key == 'R') {
-      if (!timeline_.initialized) {
+      if (operations_ == nullptr || !timeline_.initialized) {
         return;
       }
-      timeline_.replay = true;
-      timeline_.replay_cursor_ms =
-          static_cast<double>(timeline_.center_ms - timeline_.window_ms / 2);
-      refresh_timeline_panel(true);
+      loom::interaction::Operation op;
+      op.type = "timeline_replay";
+      op.origin = loom::interaction::OperationOrigin::Mouse;
+      op.operation_id = "timeline-replay-" + std::to_string(++event_counter_);
+      op.idempotency_key = op.operation_id;
+      op.params["mode"] = "on";
+      operations_->execute(op);
     } else if (key == 'h' || key == 'H') {
-      timeline_.replay = false;
-      refresh_timeline_panel(true);
+      if (operations_ == nullptr) {
+        return;
+      }
+      loom::interaction::Operation op;
+      op.type = "timeline_replay";
+      op.origin = loom::interaction::OperationOrigin::Mouse;
+      op.operation_id = "timeline-replay-" + std::to_string(++event_counter_);
+      op.idempotency_key = op.operation_id;
+      op.params["mode"] = "off";
+      operations_->execute(op);
     } else if (key == '+' || key == '=') {
-      timeline_.window_ms = std::max<int64_t>(
-          kTimelineMinWindowMs,
-          static_cast<int64_t>(timeline_.window_ms * 0.8));
-      refresh_timeline_panel(true);
+      if (operations_ == nullptr) {
+        return;
+      }
+      loom::interaction::Operation op;
+      op.type = "timeline_zoom";
+      op.origin = loom::interaction::OperationOrigin::Mouse;
+      op.operation_id = "timeline-zoom-" + std::to_string(++event_counter_);
+      op.idempotency_key = op.operation_id;
+      op.params["factor"] = "0.8";
+      operations_->execute(op);
     } else if (key == '-' || key == '_') {
-      timeline_.window_ms = std::min<int64_t>(
-          kTimelineMaxWindowMs,
-          static_cast<int64_t>(timeline_.window_ms * 1.25));
-      refresh_timeline_panel(true);
+      if (operations_ == nullptr) {
+        return;
+      }
+      loom::interaction::Operation op;
+      op.type = "timeline_zoom";
+      op.origin = loom::interaction::OperationOrigin::Mouse;
+      op.operation_id = "timeline-zoom-" + std::to_string(++event_counter_);
+      op.idempotency_key = op.operation_id;
+      op.params["factor"] = "1.25";
+      operations_->execute(op);
     }
   }
 }
@@ -1547,10 +1619,136 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
   scheduler_ = scheduler;
   operations_ = operations;
   question_store_ = questions;
+  if (operations_ == nullptr) {
+    return;
+  }
+  auto register_handler = [this](const char* type,
+                                 std::function<void()> action) {
+    loom::interaction::OperationHandler handler;
+    handler.operation_type = type;
+    handler.action = [action](const loom::interaction::Operation& op) {
+      action();
+      return loom::interaction::OperationResult::accepted(op, "ok");
+    };
+    operations_->register_operation(handler);
+  };
+  loom::interaction::OperationHandler command_handler;
+  command_handler.operation_type = "desktop_command";
+  command_handler.action = [this](const loom::interaction::Operation& op) {
+    const auto raw = op.params.find("raw");
+    if (raw != op.params.end()) {
+      run_desktop_command(raw->second);
+    }
+    return loom::interaction::OperationResult::accepted(op, "desktop command");
+  };
+  operations_->register_operation(command_handler);
+  loom::interaction::OperationHandler select_object_handler;
+  select_object_handler.operation_type = "select_object";
+  select_object_handler.action = [this](const loom::interaction::Operation& op) {
+    const auto it = op.params.find("object_id");
+    if (it != op.params.end() && !it->second.empty()) {
+      selected_object_id_ = it->second;
+      refresh_navigation_panel();
+      refresh_context_panel();
+      refresh_central_panel();
+    }
+    return loom::interaction::OperationResult::accepted(op, "object selected");
+  };
+  operations_->register_operation(select_object_handler);
+  register_handler("help", [this]() { enter_command_mode(); });
+  register_handler("next_object", [this]() { select_relative_object(1); });
+  register_handler("prev_object", [this]() { select_relative_object(-1); });
+  register_handler("toggle_replay", [this]() {
+    if (!timeline_.initialized) {
+      return;
+    }
+    timeline_.replay = !timeline_.replay;
+    if (timeline_.replay) {
+      timeline_.replay_cursor_ms = static_cast<double>(
+          timeline_.center_ms - timeline_.window_ms / 2);
+    }
+    refresh_timeline_panel(true);
+  });
+  register_handler("refresh", [this]() { rescan_workspace(); });
+  register_handler("close_app", [this]() {
+    close_embedded_applications();
+    save_profile();
+    record_event("desktop.app", "close");
+  });
+  loom::interaction::OperationHandler zoom_handler;
+  zoom_handler.operation_type = "timeline_zoom";
+  zoom_handler.action = [this](const loom::interaction::Operation& op) {
+    double factor = 0.8;
+    const auto it = op.params.find("factor");
+    if (it != op.params.end()) {
+      factor = std::atof(it->second.c_str());
+    }
+    timeline_.window_ms = std::max<int64_t>(
+        kTimelineMinWindowMs,
+        std::min<int64_t>(
+            kTimelineMaxWindowMs,
+            static_cast<int64_t>(timeline_.window_ms * factor)));
+    refresh_timeline_panel(true);
+    return loom::interaction::OperationResult::accepted(op, "timeline zoom");
+  };
+  operations_->register_operation(zoom_handler);
+  loom::interaction::OperationHandler select_handler;
+  select_handler.operation_type = "timeline_select";
+  select_handler.action = [this](const loom::interaction::Operation& op) {
+    const auto it = op.params.find("event_id");
+    if (it != op.params.end()) {
+      timeline_.selected_event_id = it->second;
+    }
+    update_timeline_hud();
+    return loom::interaction::OperationResult::accepted(op, "timeline select");
+  };
+  operations_->register_operation(select_handler);
+  loom::interaction::OperationHandler replay_handler;
+  replay_handler.operation_type = "timeline_replay";
+  replay_handler.action = [this](const loom::interaction::Operation& op) {
+    if (!timeline_.initialized) {
+      return loom::interaction::OperationResult::accepted(op, "not initialized");
+    }
+    const auto mode = op.params.find("mode");
+    if (mode != op.params.end() && mode->second == "on") {
+      timeline_.replay = true;
+    } else if (mode != op.params.end() && mode->second == "off") {
+      timeline_.replay = false;
+    } else {
+      timeline_.replay = !timeline_.replay;
+    }
+    if (timeline_.replay) {
+      timeline_.replay_cursor_ms = static_cast<double>(
+          timeline_.center_ms - timeline_.window_ms / 2);
+    }
+    refresh_timeline_panel(true);
+    return loom::interaction::OperationResult::accepted(op, "timeline replay");
+  };
+  operations_->register_operation(replay_handler);
 }
 
 void LoomDesktop::execute_command(const std::string& line) {
   exec_command(line);
+}
+
+void LoomDesktop::exec_command(const std::string& line) {
+  if (operations_ == nullptr) {
+    run_desktop_command(line);
+    return;
+  }
+  const auto parsed = loom::interaction::CommandParser().parse(line);
+  if (!parsed.ok) {
+    run_desktop_command(line);
+    return;
+  }
+  loom::interaction::Operation operation = parsed.operation;
+  operation.type = "desktop_command";
+  operation.origin = loom::interaction::OperationOrigin::Command;
+  operation.operation_id =
+      "desktop-command-" + std::to_string(++event_counter_) + "-" + line;
+  operation.idempotency_key = operation.operation_id;
+  operation.params["raw"] = line;
+  operations_->execute(operation);
 }
 
 void LoomDesktop::set_workspace_root(const std::string& root) {
@@ -1919,8 +2117,10 @@ void LoomDesktop::reload_content() {
   if (task_store_ != nullptr) {
     tasks_ = task_store_->load_all();
   }
-  if (selected_object_ >= static_cast<int>(objects_.size())) {
-    selected_object_ = objects_.empty() ? -1 : 0;
+  if (selected_object_id_.empty() ||
+      selected_object_index() < 0) {
+    selected_object_id_ = objects_.empty() ? std::string()
+                                           : objects_.front().object_id;
   }
   refresh_navigation_panel();
   refresh_context_panel();
@@ -2032,7 +2232,8 @@ std::vector<CommandDoc> command_docs() {
       {"questions", "查看待回答问题"},
       {"answer <问题ID> <文本>", "回答 Brain 的澄清问题"},
       {"approve <任务ID>", "授权 Draft/Ready 任务进入可执行状态"},
-      {"run", "后台调度已授权任务并执行最小示例 Worker"},
+      {"run [timeout_ms]", "后台调度已授权任务并执行最小示例 Worker，可设超时"},
+      {"cancel <任务ID>", "取消排队/运行中的任务（运行中发送协作取消信号）"},
       {"events [数量]", "查看最近事件及关联 ID"},
       {"app <名称|close>", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭"},
       {"close", "关闭当前嵌入应用（等价 app close，快捷键 F8）"},
@@ -2108,7 +2309,7 @@ void LoomDesktop::close_help() {
   update_header_hud();
 }
 
-void LoomDesktop::exec_command(const std::string& line) {
+void LoomDesktop::run_desktop_command(const std::string& line) {
   if (logger_) {
     logger_->info("command: " + line);
   }
@@ -2208,7 +2409,8 @@ void LoomDesktop::exec_command(const std::string& line) {
     }
     objects_ = object_store_->load_all();
     if (query.empty()) {
-      selected_object_ = objects_.empty() ? -1 : 0;
+      selected_object_id_ = objects_.empty() ? std::string()
+                                             : objects_.front().object_id;
       refresh_navigation_panel();
       refresh_context_panel();
       refresh_central_panel();
@@ -2228,7 +2430,7 @@ void LoomDesktop::exec_command(const std::string& line) {
       feedback("未找到对象: " + query);
       return;
     }
-    selected_object_ = found;
+    selected_object_id_ = objects_[found].object_id;
     refresh_navigation_panel();
     refresh_context_panel();
     refresh_central_panel();
@@ -2242,12 +2444,9 @@ void LoomDesktop::exec_command(const std::string& line) {
       return;
     }
     if (value.empty() || value == "next") {
-      selected_object_ = (selected_object_ + 1) %
-                          static_cast<int>(objects_.size());
+      select_relative_object(1);
     } else if (value == "prev") {
-      selected_object_ = (selected_object_ - 1 +
-                          static_cast<int>(objects_.size())) %
-                          static_cast<int>(objects_.size());
+      select_relative_object(-1);
     } else {
       bool numeric = !value.empty() &&
                      std::all_of(value.begin(), value.end(), [](unsigned char c) {
@@ -2272,12 +2471,16 @@ void LoomDesktop::exec_command(const std::string& line) {
         feedback("对象不存在: " + value);
         return;
       }
-      selected_object_ = found;
+      selected_object_id_ = objects_[found].object_id;
     }
     refresh_navigation_panel();
     refresh_context_panel();
     refresh_central_panel();
-    feedback("已选择: " + panel_base_name(objects_[selected_object_].path));
+    const int selected_index = selected_object_index();
+    feedback("已选择: " +
+             (selected_index >= 0
+                  ? panel_base_name(objects_[selected_index].path)
+                  : std::string("无")));
   } else if (command == "tasks") {
     tasks_ = task_store_ != nullptr ? task_store_->load_all()
                                    : std::vector<loom::task::Task>{};
@@ -2294,6 +2497,7 @@ void LoomDesktop::exec_command(const std::string& line) {
           ++completed;
           break;
         case loom::task::TaskState::Failed:
+        case loom::task::TaskState::Timeout:
         case loom::task::TaskState::Cancelled:
           ++failed;
           break;
@@ -2485,6 +2689,67 @@ void LoomDesktop::exec_command(const std::string& line) {
     tasks_ = task_store_->load_all();
     feedback("任务已授权: " + task_id + " · 可执行");
     refresh_timeline_panel(true);
+  } else if (command == "cancel") {
+    std::string task_id;
+    std::getline(input, task_id);
+    task_id = trimmed(task_id);
+    if (task_id.empty()) {
+      feedback("用法: cancel <任务ID>");
+      return;
+    }
+    if (task_store_ == nullptr) {
+      feedback("任务存储不可用");
+      return;
+    }
+    loom::task::Task task;
+    if (!task_store_->load_task(task_id, task)) {
+      feedback("任务不存在: " + task_id);
+      return;
+    }
+    if (task.state == loom::task::TaskState::Cancelled ||
+        task.state == loom::task::TaskState::Completed) {
+      feedback("任务已结束: " + task_id + " · " +
+               loom::task::to_string(task.state));
+      return;
+    }
+    if (scheduler_ != nullptr && scheduler_->cancel(task_id)) {
+      tasks_ = task_store_->load_all();
+      loom::task::Task cancelled;
+      task_store_->load_task(task_id, cancelled);
+      const bool running = cancelled.state == loom::task::TaskState::Running;
+      feedback(running ? "已发送取消信号: " + task_id
+                       : "任务已取消: " + task_id);
+      refresh_navigation_panel();
+      refresh_context_panel();
+      refresh_central_panel();
+      refresh_timeline_panel(true);
+      return;
+    }
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string correlation_id =
+        "corr-" + std::to_string(now_ms) + "-" +
+        std::to_string(++event_counter_);
+    const std::string event_id =
+        "task-cancel-" + task_id + "-" + std::to_string(now_ms) + "-" +
+        std::to_string(++event_counter_);
+    if (task_store_->transition_task(task_id, task.state,
+                                     loom::task::TaskState::Cancelled,
+                                     "cancelled by user", "desktop", event_id,
+                                     correlation_id, "")) {
+      record_event("desktop.cancel", "task_id=" + task_id,
+                   loom::platform::Severity::Info, correlation_id, "");
+      tasks_ = task_store_->load_all();
+      feedback("任务已取消: " + task_id);
+      refresh_navigation_panel();
+      refresh_context_panel();
+      refresh_central_panel();
+      refresh_timeline_panel(true);
+      return;
+    }
+    feedback("无法取消任务: " + task_id + " · " +
+             loom::task::to_string(task.state));
   } else if (command == "run") {
     if (scheduler_ == nullptr || task_store_ == nullptr) {
       feedback("调度服务不可用");
@@ -2493,6 +2758,16 @@ void LoomDesktop::exec_command(const std::string& line) {
     if (scheduler_running_.exchange(true)) {
       feedback("调度任务正在后台执行");
       return;
+    }
+    std::string timeout_text;
+    input >> timeout_text;
+    int64_t timeout_ms = 0;
+    if (!timeout_text.empty()) {
+      timeout_ms = std::atoll(timeout_text.c_str());
+      if (timeout_ms < 0 || timeout_ms > 3600000) {
+        feedback("超时时间需在 0-3600000 毫秒之间");
+        return;
+      }
     }
     const auto tasks = task_store_->load_all();
     bool submitted = false;
@@ -2509,6 +2784,7 @@ void LoomDesktop::exec_command(const std::string& line) {
       request.correlation_id =
           "run-" + std::to_string(now_ms) + "-" + task.task_id;
       request.causation_id = "";
+      request.timeout_ms = timeout_ms;
       auto worker = std::make_unique<SummaryWorker>(object_store_, task_store_);
       if (scheduler_->submit(request, std::move(worker))) {
         submitted = true;
@@ -2531,6 +2807,7 @@ void LoomDesktop::exec_command(const std::string& line) {
         scheduler_report_ = "调度完成 · completed=" +
                             std::to_string(report.completed) +
                             " failed=" + std::to_string(report.failed) +
+                            " timeout=" + std::to_string(report.timeout) +
                             " recovery=" +
                             std::to_string(report.recovery_required);
       }
@@ -2982,12 +3259,38 @@ void LoomDesktop::rescan_workspace() {
     logger_->info("rescan " + workspace_root_ + ": objects=" +
                   std::to_string(scanned.size()));
   }
-  selected_object_ = -1;
+  selected_object_id_.clear();
   refresh_navigation_panel();
   refresh_context_panel();
   refresh_central_panel();
   refresh_timeline_panel(true);
   update_header_hud();
+}
+
+int LoomDesktop::selected_object_index() const {
+  for (std::size_t index = 0; index < objects_.size(); ++index) {
+    if (objects_[index].object_id == selected_object_id_) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+void LoomDesktop::select_relative_object(int delta) {
+  if (objects_.empty()) {
+    return;
+  }
+  int current = selected_object_index();
+  if (current < 0) {
+    current = delta > 0 ? -1 : 0;
+  }
+  const int next =
+      (current + delta + static_cast<int>(objects_.size())) %
+      static_cast<int>(objects_.size());
+  selected_object_id_ = objects_[next].object_id;
+  refresh_navigation_panel();
+  refresh_context_panel();
+  refresh_central_panel();
 }
 
 void LoomDesktop::refresh_navigation_panel() {
@@ -3002,8 +3305,9 @@ void LoomDesktop::refresh_navigation_panel() {
                                      : std::vector<loom::object::Object>{};
   tasks_ = task_store_ != nullptr ? task_store_->load_all()
                                  : std::vector<loom::task::Task>{};
-  if (selected_object_ >= static_cast<int>(objects_.size())) {
-    selected_object_ = objects_.empty() ? -1 : 0;
+  if (selected_object_id_.empty() || selected_object_index() < 0) {
+    selected_object_id_ = objects_.empty() ? std::string()
+                                           : objects_.front().object_id;
   }
   panel.scene.clear();
   const std::size_t count =
@@ -3014,21 +3318,20 @@ void LoomDesktop::refresh_navigation_panel() {
     const double x = (index % 2 == 0) ? -0.45 : 0.45;
     const double y = 2.0 - static_cast<double>(index) * 0.42;
     const double z = (static_cast<double>(type % 3) - 1.0) * 0.7;
-    panel.scene.add_node(make_spatial_node(std::to_string(index), type % 3, x,
-                                           y, z, 0.42, 0.42, 0.42));
+    panel.scene.add_node(make_spatial_node(object.object_id, type % 3, x, y, z,
+                                           0.42, 0.42, 0.42));
     if (index > 0) {
       panel.scene.set_connection(static_cast<int>(index - 1),
                                  static_cast<int>(index));
     }
   }
-  if (selected_object_ >= 0 &&
-      selected_object_ < static_cast<int>(panel.scene.nodes().size())) {
-    panel.scene.select_node_by_id(std::to_string(selected_object_), true);
+  if (!selected_object_id_.empty()) {
+    panel.scene.select_node_by_id(selected_object_id_, true);
   }
+  const int selected_index = selected_object_index();
   const std::string selected =
-      selected_object_ >= 0 && selected_object_ < static_cast<int>(objects_.size())
-          ? panel_base_name(objects_[selected_object_].path)
-          : std::string();
+      selected_index >= 0 ? panel_base_name(objects_[selected_index].path)
+                          : std::string();
   char text[80];
   std::snprintf(text, sizeof(text), "导航 · 对象 %zu/%zu %s", count,
                 objects_.size(), selected.c_str());
@@ -3049,11 +3352,11 @@ void LoomDesktop::refresh_context_panel() {
     return;
   }
   std::string text;
-  if (selected_object_ < 0 ||
-      selected_object_ >= static_cast<int>(objects_.size())) {
+  const int selected_index = selected_object_index();
+  if (selected_index < 0) {
     text = "上下文 · F2 选择对象";
   } else {
-    const loom::object::Object& object = objects_[selected_object_];
+    const loom::object::Object& object = objects_[selected_index];
     char line[96];
     std::snprintf(line, sizeof(line), "%s · %s · %lldB",
                   loom::object::to_string(object.type),
@@ -3062,15 +3365,14 @@ void LoomDesktop::refresh_context_panel() {
     text = line;
   }
   panel.scene.clear();
-  if (selected_object_ >= 0 &&
-      selected_object_ < static_cast<int>(objects_.size())) {
+  if (selected_index >= 0) {
     panel.scene.add_node(make_spatial_node("sel", 1, 0.0, 0.0, 0.0, 0.9, 0.9,
                                            0.9));
-    const std::string source = objects_[selected_object_].source;
+    const std::string source = objects_[selected_index].source;
     int ring = 0;
     for (std::size_t index = 0;
          index < objects_.size() && ring < 8; ++index) {
-      if (static_cast<int>(index) == selected_object_ ||
+      if (static_cast<int>(index) == selected_index ||
           objects_[index].source != source) {
         continue;
       }
@@ -3111,19 +3413,18 @@ void LoomDesktop::refresh_central_panel() {
     const int color =
         static_cast<int>(loom::object::type_id(objects_[index].type) % 3);
     panel.scene.add_node(make_spatial_node(
-        "obj" + std::to_string(index), color, 2.4 * std::cos(angle),
+        objects_[index].object_id, color, 2.4 * std::cos(angle),
         0.35 + 0.25 * std::sin(angle * 0.5), 2.4 * std::sin(angle) - 0.4,
         0.55, 0.55, 0.55));
     panel.scene.set_connection(0, static_cast<int>(index) + 1);
   }
-  if (selected_object_ >= 0 &&
-      selected_object_ < static_cast<int>(panel.scene.nodes().size())) {
-    panel.scene.select_node_by_id(std::to_string(selected_object_), true);
+  if (!selected_object_id_.empty()) {
+    panel.scene.select_node_by_id(selected_object_id_, true);
   }
+  const int selected_index = selected_object_index();
   const std::string selected =
-      selected_object_ >= 0 && selected_object_ < static_cast<int>(objects_.size())
-          ? panel_base_name(objects_[selected_object_].path)
-          : std::string();
+      selected_index >= 0 ? panel_base_name(objects_[selected_index].path)
+                          : std::string();
   char text[80];
   const std::string app_name =
       central_app_.empty() ? std::string("无嵌入") : central_app_;
@@ -3221,41 +3522,15 @@ void LoomDesktop::handle_desktop_key(XEvent& event) {
   if (logger_) {
     logger_->info(std::string("shortcut ") + name + " -> " + operation->type);
   }
-  if (operation->type == "help") {
-    enter_command_mode();
-  } else if (operation->type == "next_object" ||
-             operation->type == "prev_object") {
-    if (objects_.empty()) {
-      return;
-    }
-    const int delta = operation->type == "next_object" ? 1 : -1;
-    selected_object_ = (selected_object_ + delta +
-                        static_cast<int>(objects_.size())) %
-                       static_cast<int>(objects_.size());
-    refresh_navigation_panel();
-    refresh_context_panel();
-    refresh_central_panel();
-  } else if (operation->type == "toggle_replay") {
-    if (!timeline_.initialized) {
-      return;
-    }
-    timeline_.replay = !timeline_.replay;
-    if (timeline_.replay) {
-      timeline_.replay_cursor_ms = static_cast<double>(
-          timeline_.center_ms - timeline_.window_ms / 2);
-    }
-    refresh_timeline_panel(true);
-  } else if (operation->type == "refresh") {
-    rescan_workspace();
-  } else if (operation->type == "close_app") {
-    close_embedded_applications();
-    save_profile();
-    record_event("desktop.app", "close");
-    header_message_ = "已关闭中央嵌入应用";
-    header_message_until_ = std::chrono::steady_clock::now() +
-                            std::chrono::seconds(6);
-    update_header_hud();
+  if (operations_ == nullptr) {
+    return;
   }
+  loom::interaction::Operation shortcut = *operation;
+  shortcut.origin = loom::interaction::OperationOrigin::Shortcut;
+  shortcut.operation_id = "shortcut-" + std::string(name) + "-" +
+                          std::to_string(++event_counter_);
+  shortcut.idempotency_key = shortcut.operation_id;
+  operations_->execute(shortcut);
 }
 
 void LoomDesktop::sync_spatial_panels() {

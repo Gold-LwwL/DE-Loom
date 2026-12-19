@@ -25,6 +25,7 @@ Scheduler::~Scheduler() = default;
 bool Scheduler::is_terminal(task::TaskState state) const {
   return state == task::TaskState::Completed ||
          state == task::TaskState::Failed ||
+         state == task::TaskState::Timeout ||
          state == task::TaskState::Cancelled;
 }
 
@@ -70,6 +71,9 @@ bool Scheduler::submit(ExecutionRequest request, std::unique_ptr<Worker> worker)
   if (!tasks_.load_task(request.task_id, existing)) {
     return false;
   }
+  if (existing.state != task::TaskState::Approved) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   Entry entry;
   entry.request = std::move(request);
@@ -99,7 +103,17 @@ void Scheduler::apply_result(Entry& entry) {
       entry.checkpoints.push_back(std::move(checkpoint));
     }
   }
-  if (entry.result.ok) {
+  if (entry.cancelled) {
+    transition(entry, task::TaskState::Cancelled, "cancelled by user");
+    emit_event("scheduler.cancelled",
+               "task_id=" + entry.request.task_id,
+               entry.request.correlation_id, entry.request.causation_id);
+  } else if (entry.timed_out) {
+    transition(entry, task::TaskState::Timeout, "execution timeout");
+    emit_event("scheduler.timeout",
+               "task_id=" + entry.request.task_id,
+               entry.request.correlation_id, entry.request.causation_id);
+  } else if (entry.result.ok) {
     transition(entry, task::TaskState::Completed, "execution completed");
     emit_event("scheduler.completed",
                "task_id=" + entry.request.task_id + " output=" +
@@ -177,6 +191,7 @@ Scheduler::RunReport Scheduler::run_until_idle() {
             emit_event("worker.started", "task_id=" + id, correlation_id,
                        causation_id);
           };
+          entry.context = context;
           // Capture the worker before moving it into the pool.
           std::unique_ptr<Worker> worker = std::move(entry.worker);
           futures.push_back(pool_.submit(std::move(worker), context));
@@ -190,20 +205,55 @@ Scheduler::RunReport Scheduler::run_until_idle() {
     }
 
     for (size_t i = 0; i < futures.size(); ++i) {
-      WorkerResult result = futures[i].get();
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::unique_lock<std::mutex> lock(mutex_);
       const auto it = entries_.find(future_ids[i]);
       if (it == entries_.end()) {
         continue;
       }
-      it->second.result = std::move(result);
+      const int64_t timeout_ms = it->second.request.timeout_ms;
+      const std::string task_id = future_ids[i];
+      const std::string correlation_id = it->second.request.correlation_id;
+      const std::string causation_id = it->second.request.causation_id;
+      lock.unlock();
+      if (timeout_ms > 0 &&
+          futures[i].wait_for(std::chrono::milliseconds(
+              timeout_ms)) == std::future_status::timeout) {
+        lock.lock();
+        const auto timed_out = entries_.find(task_id);
+        if (timed_out == entries_.end() ||
+            is_terminal(timed_out->second.state)) {
+          continue;
+        }
+        if (timed_out->second.cancelled) {
+          transition(timed_out->second, task::TaskState::Cancelled,
+                     "cancelled by user");
+          emit_event("scheduler.cancelled", "task_id=" + task_id,
+                     correlation_id, causation_id);
+          continue;
+        }
+        timed_out->second.timed_out = true;
+        if (timed_out->second.context != nullptr) {
+          timed_out->second.context->cancelled.store(true);
+        }
+        transition(timed_out->second, task::TaskState::Timeout,
+                   "execution timeout");
+        emit_event("scheduler.timeout",
+                   "task_id=" + task_id, correlation_id, causation_id);
+        continue;
+      }
+      WorkerResult result = futures[i].get();
+      lock.lock();
+      const auto completed = entries_.find(task_id);
+      if (completed == entries_.end()) {
+        continue;
+      }
+      completed->second.result = std::move(result);
       emit_event("worker.completed",
-                 "task_id=" + future_ids[i] + " ok=" +
-                     std::to_string(it->second.result.ok ? 1 : 0) +
-                     " output=" + it->second.result.output,
-                 it->second.request.correlation_id,
-                 it->second.request.causation_id);
-      apply_result(it->second);
+                 "task_id=" + task_id + " ok=" +
+                     std::to_string(completed->second.result.ok ? 1 : 0) +
+                     " output=" + completed->second.result.output,
+                 correlation_id, causation_id);
+      apply_result(completed->second);
     }
   }
 
@@ -213,6 +263,8 @@ Scheduler::RunReport Scheduler::run_until_idle() {
       report.completed++;
     } else if (entry.state == task::TaskState::Failed) {
       report.failed++;
+    } else if (entry.state == task::TaskState::Timeout) {
+      report.timeout++;
     } else if (entry.state == task::TaskState::RecoveryRequired) {
       report.recovery_required++;
     } else {
@@ -222,6 +274,25 @@ Scheduler::RunReport Scheduler::run_until_idle() {
     }
   }
   return report;
+}
+
+bool Scheduler::cancel(const std::string& task_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = entries_.find(task_id);
+  if (it == entries_.end() || is_terminal(it->second.state)) {
+    return false;
+  }
+  it->second.cancelled = true;
+  if (it->second.context != nullptr) {
+    it->second.context->cancelled.store(true);
+  }
+  if (it->second.state != task::TaskState::Running) {
+    transition(it->second, task::TaskState::Cancelled, "cancelled by user");
+    emit_event("scheduler.cancelled", "task_id=" + task_id,
+               it->second.request.correlation_id,
+               it->second.request.causation_id);
+  }
+  return true;
 }
 
 void Scheduler::emit_event(const std::string& type, const std::string& payload,

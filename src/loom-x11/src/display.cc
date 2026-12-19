@@ -35,6 +35,10 @@ void DisplayConnection::install_error_handler() {
 }
 
 DisplayConnection::DisplayConnection(const std::string& display_name) {
+  // The desktop uses the display from the UI thread and a background monitor
+  // thread. Xlib is not thread-safe unless this is called before any other
+  // Xlib function in the process.
+  XInitThreads();
   install_error_handler();
   display_ = XOpenDisplay(display_name.empty() ? nullptr : display_name.c_str());
   if (display_ == nullptr) {

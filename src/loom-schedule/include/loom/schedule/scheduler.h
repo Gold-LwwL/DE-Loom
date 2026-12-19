@@ -32,6 +32,7 @@ struct ExecutionRequest {
   std::string workflow_id;
   std::string correlation_id;
   std::string causation_id;
+  int64_t timeout_ms = 0;
 };
 
 // Minimal Scheduler (docs/09): queues executions, respects dependencies and a
@@ -52,6 +53,7 @@ class Scheduler {
   struct RunReport {
     int completed = 0;
     int failed = 0;
+    int timeout = 0;
     int recovery_required = 0;
     int remaining = 0;
     std::vector<std::string> notes;
@@ -66,6 +68,10 @@ class Scheduler {
   // any retry, docs/12 §5). Does not rerun workers.
   RunReport recover();
 
+  // Cooperative cancellation. Running workers observe the cancelled flag;
+  // queued/approved tasks transition directly to Cancelled.
+  bool cancel(const std::string& task_id);
+
   int max_concurrent() const { return pool_.max_concurrent(); }
 
  private:
@@ -79,7 +85,10 @@ class Scheduler {
     ExecutionRequest request;
     std::unique_ptr<Worker> worker;
     std::shared_ptr<Hooks> hooks;
+    std::shared_ptr<WorkerContext> context;
     task::TaskState state = task::TaskState::Draft;
+    bool cancelled = false;
+    bool timed_out = false;
     std::vector<Checkpoint> checkpoints;
     WorkerResult result;
     int64_t started_at_ms = 0;

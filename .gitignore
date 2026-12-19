@@ -9,3 +9,5 @@ tools/loom_http_desktop.py
 *.obj
 *.a
 Testing/
+/TASK.md
+/loom-inventory.sh

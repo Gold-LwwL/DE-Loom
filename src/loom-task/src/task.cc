@@ -20,6 +20,7 @@ const EnumMapping kMappings[] = {
     {TaskState::Running, "running"},
     {TaskState::Completed, "completed"},
     {TaskState::Failed, "failed"},
+    {TaskState::Timeout, "timeout"},
     {TaskState::Paused, "paused"},
     {TaskState::Blocked, "blocked"},
     {TaskState::Cancelled, "cancelled"},
@@ -64,26 +65,33 @@ bool is_valid_transition(TaskState from, TaskState to) {
       return to == TaskState::Queued || to == TaskState::Cancelled;
     case TaskState::Queued:
       return to == TaskState::Running || to == TaskState::Blocked ||
-             to == TaskState::RecoveryRequired || to == TaskState::Cancelled;
+             to == TaskState::RecoveryRequired || to == TaskState::Timeout ||
+             to == TaskState::Cancelled;
     case TaskState::Running:
       return to == TaskState::Completed || to == TaskState::Failed ||
-             to == TaskState::Paused || to == TaskState::NeedsUserInput ||
+             to == TaskState::Timeout || to == TaskState::Paused ||
+             to == TaskState::NeedsUserInput ||
              to == TaskState::RecoveryRequired || to == TaskState::Cancelled;
     case TaskState::Paused:
       return to == TaskState::Running || to == TaskState::Ready ||
-             to == TaskState::Failed || to == TaskState::RecoveryRequired ||
+             to == TaskState::Failed || to == TaskState::Timeout ||
+             to == TaskState::RecoveryRequired ||
              to == TaskState::Cancelled;
     case TaskState::Blocked:
       return to == TaskState::Ready || to == TaskState::NeedsUserInput ||
-             to == TaskState::Cancelled;
+             to == TaskState::Timeout || to == TaskState::Cancelled;
     case TaskState::NeedsUserInput:
       return to == TaskState::Ready || to == TaskState::Running ||
-             to == TaskState::Cancelled;
+             to == TaskState::Timeout || to == TaskState::Cancelled;
     case TaskState::RecoveryRequired:
       return to == TaskState::Ready || to == TaskState::Failed ||
-             to == TaskState::Cancelled;
+             to == TaskState::Timeout || to == TaskState::Cancelled;
     case TaskState::Failed:
-      return to == TaskState::Ready || to == TaskState::Cancelled;
+      return to == TaskState::Ready || to == TaskState::Timeout ||
+             to == TaskState::Cancelled;
+    case TaskState::Timeout:
+      return to == TaskState::RecoveryRequired || to == TaskState::Failed ||
+             to == TaskState::Cancelled;
     case TaskState::Completed:
     case TaskState::Cancelled:
       return false;

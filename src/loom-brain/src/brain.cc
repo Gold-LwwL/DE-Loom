@@ -145,17 +145,6 @@ SubmitResult Brain::submit_request(const std::string& text,
       persist("brain.request.received", "request=" + text, correlation_id,
               causation_id);
 
-  // Only known operation types go through the engine; unknown types fall to
-  // the decision step so the user can be asked to clarify.
-  if (engine_->has_handler(parsed.operation.type)) {
-    const auto engine_result = engine_->execute(parsed.operation);
-    if (!engine_result.success) {
-      result.status = "denied";
-      result.detail = engine_result.error;
-      return result;
-    }
-  }
-
   const auto decision = decision_.decide(parsed, text);
 
   if (decision.kind == DecisionKind::ProposeTask) {
