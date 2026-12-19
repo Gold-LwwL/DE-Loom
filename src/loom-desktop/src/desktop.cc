@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cctype>
+#include <cerrno>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -319,6 +320,13 @@ LoomDesktop::LoomDesktop(const DesktopConfig& config, Logging* logger)
     fullscreen_mode_ = "widget";
   }
   logger_ = logger;
+  {
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    session_id_ = "session-" + std::to_string(now_ms);
+  }
 }
 
 LoomDesktop::~LoomDesktop() {
@@ -970,6 +978,80 @@ void LoomDesktop::init_spatial_panels() {
 
 void LoomDesktop::set_event_store(loom::platform::EventStore* store) {
   event_store_ = store;
+  restore_app_runs();
+}
+
+void LoomDesktop::restore_app_runs() {
+  app_runs_.clear();
+  if (event_store_ == nullptr) {
+    return;
+  }
+  std::vector<loom::platform::EventEnvelope> events;
+  event_store_->load_events(kTimelineMaxEvents * 4, events);
+  std::sort(events.begin(), events.end(),
+            [](const loom::platform::EventEnvelope& a,
+               const loom::platform::EventEnvelope& b) {
+              return a.occurred_at_ms < b.occurred_at_ms;
+            });
+  const int64_t now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  for (const loom::platform::EventEnvelope& event : events) {
+    if (event.event_type != "app.lifecycle") {
+      continue;
+    }
+    const std::string activity_id = payload_field(event.payload, "activity_id");
+    const std::string app = payload_field(event.payload, "app");
+    const std::string status = payload_field(event.payload, "status");
+    const std::string reason = payload_field(event.payload, "reason");
+    const std::string pid_text = payload_field(event.payload, "pid");
+    const std::string window_text = payload_field(event.payload, "window");
+    const std::string session = payload_field(event.payload, "session");
+    if (activity_id.empty()) {
+      continue;
+    }
+    AppRun* run = nullptr;
+    for (AppRun& existing : app_runs_) {
+      if (existing.activity_id == activity_id) {
+        run = &existing;
+        break;
+      }
+    }
+    if (run == nullptr && event.payload.rfind("start", 0) == 0) {
+      AppRun created;
+      created.activity_id = activity_id;
+      created.label = app;
+      created.pid = static_cast<pid_t>(std::atol(pid_text.c_str()));
+      created.window_id = static_cast<uint64_t>(
+          std::strtoull(window_text.c_str(), nullptr, 10));
+      created.start_ms = event.occurred_at_ms;
+      created.end_ms = 0;
+      created.status = status.empty() ? "Starting" : status;
+      created.session_id = session;
+      app_runs_.push_back(created);
+      continue;
+    }
+    if (run != nullptr && event.payload.rfind("end", 0) == 0) {
+      run->end_ms = event.occurred_at_ms;
+      run->status = status.empty() ? "Exited" : status;
+      run->exit_reason = reason;
+    }
+  }
+  // Reconcile still-open intervals: a run whose process is gone was closed
+  // abnormally (crash), otherwise it is still running.
+  for (AppRun& run : app_runs_) {
+    if (run.end_ms != 0) {
+      continue;
+    }
+    const bool alive =
+        run.pid > 0 && ::kill(run.pid, 0) == 0 && errno != EPERM;
+    if (!alive) {
+      run.end_ms = now_ms;
+      run.status = "Crashed";
+      run.exit_reason = "process gone";
+    }
+  }
 }
 
 int LoomDesktop::spatial_panel_for_window(Window window) const {
@@ -1121,37 +1203,23 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
   const int64_t cursor =
       replaying ? static_cast<int64_t>(timeline_.replay_cursor_ms) : anchor;
 
-  // Lanes: 0 system, 1 tasks, 2 applications, 3 configuration changes.
-  const auto lane_for_event = [](const std::string& type) {
-    if (type.find("task") != std::string::npos ||
-        type.find("brain.") != std::string::npos ||
-        type.find("scheduler.") != std::string::npos ||
-        type.find("worker.") != std::string::npos ||
-        type.find("user.question") != std::string::npos ||
-        type.find("desktop.request") != std::string::npos ||
-        type.find("desktop.answer") != std::string::npos ||
-        type.find("desktop.approve") != std::string::npos) {
-      return 1;
+  // Multi-track timeline: lane 0 is the central main timeline (system,
+  // tasks and configuration events); every application gets its own thin
+  // track below it. All tracks share one time axis, so the same instant maps
+  // to the same horizontal position everywhere.
+  std::vector<std::string> app_tracks;
+  for (const AppRun& run : app_runs_) {
+    if (std::find(app_tracks.begin(), app_tracks.end(), run.label) ==
+        app_tracks.end()) {
+      app_tracks.push_back(run.label);
     }
-    if (type.find("app") != std::string::npos ||
-        type.find("box") != std::string::npos) {
-      return 2;
-    }
-    if (type.find("layout") != std::string::npos ||
-        type.find("font") != std::string::npos ||
-        type.find("color") != std::string::npos ||
-        type.find("style") != std::string::npos ||
-        type.find("speed") != std::string::npos ||
-        type.find("central") != std::string::npos ||
-        type.find("dock") != std::string::npos ||
-        type.find("scan") != std::string::npos ||
-        type.find("reload") != std::string::npos) {
-      return 3;
-    }
-    return 0;
-  };
+  }
+  const std::size_t kMaxAppTracks = 8;
+  const std::size_t visible_app_tracks =
+      std::min(app_tracks.size(), kMaxAppTracks);
+  const int lane_count = static_cast<int>(1 + visible_app_tracks);
+  timeline_.lane_count = lane_count;
 
-  const int lane_count = 4;
   timeline_.marks.clear();
   for (const loom::platform::EventEnvelope& event : events) {
     const double norm = time_to_norm(event.occurred_at_ms);
@@ -1160,7 +1228,7 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     }
     TimelineViewState::MarkState mark;
     mark.x = norm;
-    mark.lane = lane_for_event(event.event_type);
+    mark.lane = 0;
     const int severity = static_cast<int>(event.severity);
     mark.color = severity >= 2 ? 2 : (severity == 1 ? 1 : 0);
     mark.shape = 0;
@@ -1177,9 +1245,16 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
   };
   std::vector<Span> spans;
 
-  // Application runs become intervals on the application lane so the
-  // operator sees which program ran and for how long.
+  // Application runs become real intervals on their own track. Each launch
+  // is a separate interval; a still-running app extends to "now".
   for (const AppRun& run : app_runs_) {
+    const std::size_t track =
+        static_cast<std::size_t>(
+            std::find(app_tracks.begin(), app_tracks.end(), run.label) -
+            app_tracks.begin());
+    if (track >= visible_app_tracks) {
+      continue;
+    }
     const double start = time_to_norm(run.start_ms);
     const double end = time_to_norm(run.end_ms > 0 ? run.end_ms : wall_now);
     if (end < 0.0 || start > 1.0) {
@@ -1188,14 +1263,14 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     Span span;
     span.x0 = std::max(0.0, start);
     span.x1 = std::min(1.0, std::max(end, start + 0.01));
-    span.lane = 2;
+    span.lane = static_cast<int>(track + 1);
     span.color = 1;
     span.label = run.label;
     spans.push_back(span);
   }
 
-  // Executed tasks follow their timestamp; planned work (ready/approved)
-  // becomes an outlined interval in the future divisions on the right.
+  // Executed tasks follow their timestamp on the main timeline; planned work
+  // (ready/approved) becomes an outlined interval in the future divisions.
   int planned_slot = 0;
   const std::size_t task_count =
       std::min(tasks_.size(), static_cast<std::size_t>(24));
@@ -1211,7 +1286,7 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
         if (norm >= 0.0 && norm <= 1.0) {
           TimelineViewState::MarkState mark;
           mark.x = norm;
-          mark.lane = 1;
+          mark.lane = 0;
           mark.color = task.state == loom::task::TaskState::Running
                            ? 1
                            : (task.state == loom::task::TaskState::Completed
@@ -1226,7 +1301,7 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
         Span span;
         span.x0 = 0.62 + 0.06 * (planned_slot++ % 4);
         span.x1 = std::min(1.0, span.x0 + 0.05);
-        span.lane = 1;
+        span.lane = 0;
         span.color = 0;
         span.outline = true;
         span.label = task.description;
@@ -1269,7 +1344,7 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     const double x1 = surface_w - margin;
     const double y0 = margin + top_h;
     const double y1 = surface_h - margin - bottom_h;
-    const double lane_h = (y1 - y0) / lane_count;
+    const double lane_h = (y1 - y0) / std::max(1, lane_count);
     auto lane_y = [y0, lane_h](int lane) {
       return y0 + lane_h * (static_cast<double>(lane) + 0.5);
     };
@@ -1308,46 +1383,65 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     }
     cairo_stroke(cr);
 
-    const char* lane_names[lane_count] = {"系统", "任务", "应用", "配置"};
-    const double lane_colors[lane_count][3] = {
-        {0.30, 0.85, 0.95}, {0.78, 0.50, 0.98}, {0.40, 0.90, 0.62},
-        {1.00, 0.72, 0.35}};
-    for (int lane = 0; lane < lane_count; ++lane) {
-      const double y = lane_y(lane);
-      cairo_set_source_rgba(cr, 0.55, 0.75, 0.98, 0.22);
-      cairo_set_line_width(cr, 1.0);
+    // Main timeline: highest visual weight (thick line + bright markers).
+    const double main_y = lane_y(0);
+    cairo_set_source_rgba(cr, 0.35, 0.75, 1.0, 0.95);
+    cairo_set_line_width(cr, 3.0);
+    cairo_move_to(cr, margin, main_y);
+    cairo_line_to(cr, x1, main_y);
+    cairo_stroke(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 0.35, 0.75, 1.0, 0.95);
+    cairo_arc(cr, margin + 7.0, main_y, 4.0, 0.0, 2.0 * M_PI);
+    cairo_fill(cr);
+    draw_text(margin + 14.0, main_y, "主时间线", 0.55, 0.85, 1.0, 0.95, 0);
+
+    // Application tracks: one thin line per application.
+    for (std::size_t track = 0; track < visible_app_tracks; ++track) {
+      const double y = lane_y(static_cast<int>(track + 1));
+      cairo_set_source_rgba(cr, 0.40, 0.90, 0.62, 0.30);
+      cairo_set_line_width(cr, 1.5);
       cairo_move_to(cr, margin, y);
       cairo_line_to(cr, x1, y);
       cairo_stroke(cr);
-      cairo_set_source_rgba(cr, lane_colors[lane][0], lane_colors[lane][1],
-                            lane_colors[lane][2], 0.95);
-      cairo_arc(cr, margin + 7.0, y, 3.0, 0.0, 2.0 * M_PI);
+      cairo_set_source_rgba(cr, 0.40, 0.90, 0.62, 0.95);
+      cairo_arc(cr, margin + 7.0, y, 2.5, 0.0, 2.0 * M_PI);
       cairo_fill(cr);
-      draw_text(margin + 14.0, y, lane_names[lane], lane_colors[lane][0],
-                lane_colors[lane][1], lane_colors[lane][2], 0.95, 0);
+      std::string label = app_tracks[track];
+      if (label.size() > 10) {
+        label.resize(10);
+      }
+      draw_text(margin + 14.0, y, label, 0.55, 0.92, 0.70, 0.95, 0);
+    }
+    if (app_tracks.size() > visible_app_tracks) {
+      draw_text(margin + 14.0, y1 + 2.0,
+                "+" + std::to_string(app_tracks.size() - visible_app_tracks) +
+                    " 更多应用",
+                0.6, 0.7, 0.85, 0.8, 0);
     }
 
     draw_text((x0 + now_px) / 2.0, margin + 2.0, "过去 · 3/5", 0.75, 0.82,
               0.95, 0.9, 2);
-    draw_text(now_px + 10.0, margin + 2.0, "未来 · 2/5", 0.85, 0.75, 1.0,
-              0.9, 0);
+    draw_text(now_px + (x1 - now_px) / 2.0, margin + 2.0, "未来 · 2/5",
+              0.85, 0.75, 1.0, 0.9, 2);
 
     for (const Span& span : spans) {
       const double sx0 = norm_to_px(span.x0);
       const double sx1 = norm_to_px(span.x1);
       const double y = lane_y(span.lane);
-      const double height = std::max(4.0, lane_h * 0.45);
-      cairo_set_source_rgba(cr, lane_colors[span.lane][0],
-                            lane_colors[span.lane][1],
-                            lane_colors[span.lane][2],
+      const double height =
+          span.lane == 0 ? std::max(5.0, lane_h * 0.55)
+                         : std::max(4.0, lane_h * 0.45);
+      const double red = span.lane == 0 ? 0.35 : 0.40;
+      const double green = span.lane == 0 ? 0.75 : 0.90;
+      const double blue = span.lane == 0 ? 1.00 : 0.62;
+      cairo_set_source_rgba(cr, red, green, blue,
                             span.outline ? 0.18 : 0.35);
       cairo_rectangle(cr, sx0, y - height / 2.0, std::max(2.0, sx1 - sx0),
                       height);
       cairo_fill(cr);
-      cairo_set_source_rgba(cr, lane_colors[span.lane][0],
-                            lane_colors[span.lane][1],
-                            lane_colors[span.lane][2], 0.95);
-      cairo_set_line_width(cr, 1.0);
+      cairo_set_source_rgba(cr, red, green, blue, 0.95);
+      cairo_set_line_width(cr, span.lane == 0 ? 1.5 : 1.0);
       if (span.outline) {
         const double dashes[2] = {3.0, 3.0};
         cairo_set_dash(cr, dashes, 2, 0.0);
@@ -1378,24 +1472,15 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
           !timeline_.selected_event_id.empty() &&
           timeline_.events[index].event_id == timeline_.selected_event_id;
       cairo_set_source_rgba(cr, color[0], color[1], color[2], 0.95);
-      if (mark.lane == 0) {
-        cairo_arc(cr, x, y, size, 0.0, 2.0 * M_PI);
-        cairo_fill(cr);
-      } else if (mark.lane == 1) {
+      if (mark.shape == 1) {
         cairo_move_to(cr, x, y - size);
         cairo_line_to(cr, x + size, y);
         cairo_line_to(cr, x, y + size);
         cairo_line_to(cr, x - size, y);
         cairo_close_path(cr);
         cairo_fill(cr);
-      } else if (mark.lane == 2) {
-        cairo_rectangle(cr, x - size, y - size, size * 2.0, size * 2.0);
-        cairo_fill(cr);
       } else {
-        cairo_move_to(cr, x, y - size);
-        cairo_line_to(cr, x + size, y + size);
-        cairo_line_to(cr, x - size, y + size);
-        cairo_close_path(cr);
+        cairo_arc(cr, x, y, size, 0.0, 2.0 * M_PI);
         cairo_fill(cr);
       }
       if (selected) {
@@ -1482,11 +1567,10 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     }
 
     const std::string summary =
-        format_timeline_day(anchor, "full") + " " +
-        format_timeline_day(anchor, "week") + " · 事件 " +
-        std::to_string(events.size()) + " · 任务 " +
-        std::to_string(tasks_.size());
-    draw_text(x1, margin + 2.0, summary, 0.7, 0.8, 0.95, 0.85, 1);
+        "事件 " + std::to_string(events.size()) + " · 任务 " +
+        std::to_string(tasks_.size()) + " · 应用 " +
+        std::to_string(app_tracks.size());
+    draw_text(margin, margin + 2.0, summary, 0.7, 0.8, 0.95, 0.85, 0);
 
     const int stride = cairo_image_surface_get_stride(surface);
     const uint8_t* source = cairo_image_surface_get_data(surface);
@@ -1728,7 +1812,8 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
       const double hit_x1 = std::max(1, attrs.width) - 6.0;
       const double hit_y0 = 6.0 + 30.0;
       const double hit_y1 = std::max(1, attrs.height) - 6.0 - 14.0;
-      const double hit_lane_h = (hit_y1 - hit_y0) / 4.0;
+      const double hit_lane_h =
+          (hit_y1 - hit_y0) / std::max(1, timeline_.lane_count);
       std::size_t best = timeline_.marks.size();
       double best_distance = 12.0;
       for (std::size_t index = 0; index < timeline_.marks.size(); ++index) {
@@ -1832,6 +1917,212 @@ void LoomDesktop::set_content_stores(loom::object::ObjectStore* objects,
   task_store_ = tasks;
 }
 
+namespace {
+
+// Unified command registry: every command name, description, usage,
+// subcommand, parameter, completer and context help is defined exactly once
+// here. Command registration, `help`, Tab completion and `?` all read from
+// this single source, so they can never drift apart.
+struct CommandParam {
+  const char* name;
+  const char* type;  // string|int|enum|object|task|app|box|path|region|color
+  const char* description;
+};
+
+struct CommandSub {
+  const char* name;
+  const char* usage;
+  const char* description;
+};
+
+struct CommandSpec {
+  const char* name;
+  const char* description;
+  const char* usage;
+  std::vector<CommandSub> subcommands;
+  std::vector<CommandParam> params;
+  // Completer kind used by Tab: none|app|object|task|box|path|region|style|
+  // speed|central|dock|color|timeline|box_action|layout_region|history.
+  const char* completer;
+};
+
+const std::vector<CommandSpec>& command_specs() {
+  static const std::vector<CommandSpec> specs = {
+      {"help", "展开/查询命令面板", "help [命令]",
+       {{"app", "help app", "查看 app 命令的参数与示例"},
+        {"box", "help box", "查看 box 命令的参数与示例"},
+        {"timeline", "help timeline", "查看 timeline 命令的参数与示例"}},
+       {{"命令", "string", "可选：要查看帮助的命令名"}}, "none"},
+      {"reload", "重载对象、任务与时间轴", "reload", {}, {}, "none"},
+      {"style", "切换桌面主题", "style dark|neon|paper",
+       {{"dark", "style dark", "深色主题"},
+        {"neon", "style neon", "霓虹主题"},
+        {"paper", "style paper", "纸张主题"}},
+       {{"主题", "enum", "dark|neon|paper"}}, "style"},
+      {"speed", "调整三维动画速度", "speed off|slow|normal|fast",
+       {{"off", "speed off", "关闭动画"},
+        {"slow", "speed slow", "慢速"},
+        {"normal", "speed normal", "正常"},
+        {"fast", "speed fast", "快速"}},
+       {{"速度", "enum", "off|slow|normal|fast"}}, "speed"},
+      {"scan", "重设工作区并重新扫描", "scan [路径]",
+       {}, {{"路径", "path", "可选：新的工作区根目录"}}, "path"},
+      {"status", "显示主题、速度与扫描根", "status", {}, {}, "none"},
+      {"objects", "搜索并选中匹配对象", "objects [关键字]",
+       {}, {{"关键字", "string", "可选：对象路径/来源关键字"}}, "object"},
+      {"select", "选择导航对象", "select <编号|next|prev|路径片段>",
+       {{"next", "select next", "选择下一个"},
+        {"prev", "select prev", "选择上一个"}},
+       {{"对象", "object", "编号、next、prev 或路径片段"}}, "object"},
+      {"tasks", "显示任务统计", "tasks", {}, {}, "none"},
+      {"task", "显示任务详情", "task <任务ID>",
+       {}, {{"任务ID", "task", "任务标识"}}, "task"},
+      {"request", "提交任务请求，由 Brain 生成提案或澄清问题",
+       "request <文本>", {}, {{"文本", "string", "自然语言请求"}}, "none"},
+      {"questions", "查看待回答问题", "questions", {}, {}, "none"},
+      {"answer", "回答 Brain 的澄清问题", "answer <问题ID> <文本>",
+       {}, {{"问题ID", "string", "问题标识"},
+            {"文本", "string", "回答内容"}}, "none"},
+      {"approve", "授权 Draft/Ready 任务进入可执行状态", "approve <任务ID>",
+       {}, {{"任务ID", "task", "任务标识"}}, "task"},
+      {"run", "后台调度已授权任务并执行最小示例 Worker，可设超时",
+       "run [timeout_ms]", {}, {{"timeout_ms", "int", "可选：超时毫秒"}}, "none"},
+      {"cancel", "取消排队/运行中的任务（运行中发送协作取消信号）",
+       "cancel <任务ID>", {}, {{"任务ID", "task", "任务标识"}}, "task"},
+      {"events", "查看最近事件及关联 ID", "events [数量]",
+       {}, {{"数量", "int", "可选：事件条数"}}, "none"},
+      {"history", "按对象或任务查询时间轴历史", "history object|task <ID>",
+       {{"object", "history object <ID>", "按对象查询"},
+        {"task", "history task <ID>", "按任务查询"}},
+       {{"类型", "enum", "object|task"}, {"ID", "string", "对象或任务标识"}},
+       "history"},
+      {"compare", "对比当前状态与最近历史事件", "compare object|task <ID>",
+       {{"object", "compare object <ID>", "按对象对比"},
+        {"task", "compare task <ID>", "按任务对比"}},
+       {{"类型", "enum", "object|task"}, {"ID", "string", "对象或任务标识"}},
+       "history"},
+      {"timeline", "时间轴回放/缩放/平移", "timeline replay|zoom|pan ...",
+       {{"replay", "timeline replay [on|off]", "回放开关"},
+        {"zoom", "timeline zoom in|out", "缩放"},
+        {"pan", "timeline pan left|right [秒]", "平移"}},
+       {{"动作", "enum", "replay|zoom|pan"}}, "timeline"},
+      {"move", "通过命令移动对象空间位置", "move <对象ID> <x> <y> <z>",
+       {}, {{"对象ID", "object", "对象标识"},
+            {"x", "string", "X 坐标"}, {"y", "string", "Y 坐标"},
+            {"z", "string", "Z 坐标"}}, "object"},
+      {"link", "建立对象空间关系", "link <对象ID> <对象ID> [关系]",
+       {}, {{"对象ID", "object", "源对象"},
+            {"对象ID", "object", "目标对象"},
+            {"关系", "string", "可选：关系名"}}, "object"},
+      {"app", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭",
+       "app <名称|close>",
+       {{"close", "app close", "关闭当前嵌入应用"},
+        {"xterm", "app xterm", "嵌入 xterm"},
+        {"vim", "app vim", "嵌入 vim"},
+        {"emacs", "app emacs", "嵌入 emacs"}},
+       {{"名称", "app", "应用名或 close"}}, "app"},
+      {"close", "关闭当前嵌入应用（等价 app close，快捷键 F8）", "close",
+       {}, {}, "none"},
+      {"apps", "列出可嵌入的内置应用", "apps", {}, {}, "none"},
+      {"boxes", "列出启动盒", "boxes", {}, {}, "none"},
+      {"box", "建盒·设环境变量/启动命令/追加参数·按盒启动",
+       "box <名称> create|env|cmd|arg|run|show|del",
+       {{"create", "box <名称> create", "创建启动盒"},
+        {"env", "box <名称> env KEY=VALUE", "设置环境变量"},
+        {"cmd", "box <名称> cmd <程序> [参数...]", "设置启动命令"},
+        {"arg", "box <名称> arg <参数...>", "追加启动参数"},
+        {"run", "box <名称> run", "按盒启动"},
+        {"show", "box <名称> show", "显示盒子配置"},
+        {"del", "box <名称> del", "删除启动盒"}},
+       {{"名称", "box", "盒子名"}, {"动作", "enum", "create|env|cmd|arg|run|show|del"}},
+       "box_action"},
+      {"layout", "调整各区域尺寸", "layout <区域> <像素>",
+       {{"header", "layout header <像素>", "顶部状态区"},
+        {"navigation", "layout navigation <像素>", "左侧导航区"},
+        {"central", "layout central <像素>", "中央应用区"},
+        {"context", "layout context <像素>", "右侧上下文区"},
+        {"timeline", "layout timeline <像素>", "底部时间轴"}},
+       {{"区域", "region", "header|navigation|central|context|timeline"},
+        {"像素", "int", "区域尺寸"}}, "layout_region"},
+      {"central", "中央嵌入区占满或留半", "central full|half",
+       {{"full", "central full", "占满"}, {"half", "central half", "留半"}},
+       {{"模式", "enum", "full|half"}}, "central"},
+      {"dock", "把嵌入窗口停靠到左/中/右区域", "dock left|center|right",
+       {{"left", "dock left", "左侧"}, {"center", "dock center", "中间"},
+        {"right", "dock right", "右侧"}},
+       {{"位置", "enum", "left|center|right"}}, "dock"},
+      {"font", "设置界面字体大小", "font <8-40>",
+       {}, {{"大小", "int", "8-40"}}, "none"},
+      {"color", "设置颜色（bg/grid/node/warn/alert），color reset 恢复",
+       "color <角色> <#rrggbb>",
+       {{"bg", "color bg #rrggbb", "背景"}, {"grid", "color grid #rrggbb", "网格"},
+        {"node", "color node #rrggbb", "节点"}, {"warn", "color warn #rrggbb", "警告"},
+        {"alert", "color alert #rrggbb", "告警"}, {"reset", "color reset", "恢复默认"}},
+       {{"角色", "color", "bg|grid|node|warn|alert|reset"},
+        {"颜色", "string", "#rrggbb"}}, "color"},
+  };
+  return specs;
+}
+
+const CommandSpec* find_command_spec(const std::string& name) {
+  for (const CommandSpec& spec : command_specs()) {
+    if (name == spec.name) {
+      return &spec;
+    }
+  }
+  return nullptr;
+}
+
+std::string help_text(const std::string& topic) {
+  const std::string needle = lowered(trimmed(topic));
+  std::string text = "Loom DE 命令面板 · 输入命令后 Enter 执行 · Tab 补全 · ? 帮助\n";
+  if (needle.empty()) {
+    for (const CommandSpec& spec : command_specs()) {
+      text += spec.usage;
+      text += "  —  ";
+      text += spec.description;
+      text += '\n';
+    }
+    return text;
+  }
+  // `app launch ?` style: first token is the command, second the subcommand.
+  std::istringstream parts(needle);
+  std::string verb;
+  parts >> verb;
+  std::string sub;
+  parts >> sub;
+  const CommandSpec* spec = find_command_spec(verb);
+  if (spec == nullptr) {
+    return "没有这个命令: " + topic + "\n输入 help 查看全部命令";
+  }
+  text = "命令 " + std::string(spec->name) + " — " + spec->description + "\n";
+  text += "用法: " + std::string(spec->usage) + "\n";
+  if (!spec->params.empty()) {
+    text += "参数:\n";
+    for (const CommandParam& param : spec->params) {
+      text += "  " + std::string(param.name) + " (" + param.type + "): " +
+              param.description + "\n";
+    }
+  }
+  if (!spec->subcommands.empty()) {
+    text += "子命令:\n";
+    for (const CommandSub& item : spec->subcommands) {
+      text += "  " + std::string(item.usage) + "  —  " + item.description + "\n";
+    }
+  }
+  if (!sub.empty()) {
+    for (const CommandSub& item : spec->subcommands) {
+      if (sub == item.name) {
+        text += "示例: " + std::string(item.usage) + "\n";
+        break;
+      }
+    }
+  }
+  return text;
+}
+
+}
+
 void LoomDesktop::set_task_services(loom::brain::Brain* brain,
                                     loom::schedule::Scheduler* scheduler,
                                     loom::interaction::OperationEngine* operations,
@@ -1877,13 +2168,13 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     };
     operations_->register_operation(handler);
   };
-  for (const char* verb : {"help", "reload", "style", "theme", "speed", "scan",
-                           "status", "objects", "search", "select", "tasks",
-                           "task", "request", "questions", "answer", "approve",
-                           "cancel", "run", "events", "history", "close", "quit",
-                           "app", "apps", "boxes", "box", "layout", "central",
-                           "dock", "font", "color", "desktop_command"}) {
-    register_command(verb);
+  // Register exactly the commands declared in the unified registry (plus the
+  // legacy aliases that existing profiles/tests rely on).
+  for (const CommandSpec& spec : command_specs()) {
+    register_command(spec.name);
+  }
+  for (const char* alias : {"theme", "search", "quit", "desktop_command"}) {
+    register_command(alias);
   }
 
   loom::interaction::OperationHandler select_object_handler;
@@ -2313,6 +2604,18 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
 
 void LoomDesktop::execute_command(const std::string& line) {
   exec_command(line);
+}
+
+std::vector<std::string> LoomDesktop::command_names() const {
+  std::vector<std::string> names;
+  for (const CommandSpec& spec : command_specs()) {
+    names.push_back(spec.name);
+  }
+  return names;
+}
+
+std::string LoomDesktop::command_help_text(const std::string& topic) const {
+  return help_text(topic);
 }
 
 void LoomDesktop::exec_command(const std::string& line) {
@@ -2786,72 +3089,6 @@ namespace {
 
 std::string panel_base_name(const std::string& path);
 
-struct CommandDoc {
-  const char* usage;
-  const char* description;
-};
-
-std::vector<CommandDoc> command_docs() {
-  return {
-      {"help [命令]", "展开/查询命令面板"},
-      {"reload", "重载对象、任务与时间轴"},
-      {"style dark|neon|paper", "切换桌面主题"},
-      {"speed off|slow|normal|fast", "调整三维动画速度"},
-      {"scan [路径]", "重设工作区并重新扫描"},
-      {"status", "显示主题、速度与扫描根"},
-      {"objects [关键字]", "搜索并选中匹配对象"},
-      {"select <编号|next|prev|路径片段>", "选择导航对象"},
-      {"tasks", "显示任务统计"},
-      {"task <任务ID>", "显示任务详情"},
-      {"request <文本>", "提交任务请求，由 Brain 生成提案或澄清问题"},
-      {"questions", "查看待回答问题"},
-      {"answer <问题ID> <文本>", "回答 Brain 的澄清问题"},
-      {"approve <任务ID>", "授权 Draft/Ready 任务进入可执行状态"},
-      {"run [timeout_ms]", "后台调度已授权任务并执行最小示例 Worker，可设超时"},
-      {"cancel <任务ID>", "取消排队/运行中的任务（运行中发送协作取消信号）"},
-      {"events [数量]", "查看最近事件及关联 ID"},
-      {"history object|task <ID>", "按对象或任务查询时间轴历史"},
-      {"compare object|task <ID>", "对比当前状态与最近历史事件"},
-      {"timeline replay [on|off]", "时间轴回放开关"},
-      {"timeline zoom in|out", "时间轴缩放"},
-      {"timeline pan left|right [秒]", "时间轴平移"},
-      {"move <对象ID> <x> <y> <z>", "通过命令移动对象空间位置"},
-      {"link <对象ID> <对象ID> [关系]", "建立对象空间关系"},
-      {"app <名称|close>", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭"},
-      {"close", "关闭当前嵌入应用（等价 app close，快捷键 F8）"},
-      {"apps", "列出可嵌入的内置应用"},
-      {"boxes", "列出启动盒"},
-      {"box <名称> create|env|cmd|arg|run|show|del", "建盒·设环境变量/启动命令/追加参数·按盒启动"},
-      {"layout <区域> <像素>", "调整各区域尺寸（header/navigation/central/context/timeline）"},
-      {"central full|half", "中央嵌入区占满或留半（留白放其他内容）"},
-      {"dock left|center|right", "把嵌入窗口停靠到左/中/右区域"},
-      {"font <8-40>", "设置界面字体大小"},
-      {"color <角色> <#rrggbb>", "设置颜色（bg/grid/node/warn/alert），color reset 恢复"},
-  };
-}
-
-std::string help_text(const std::string& topic) {
-  std::string needle = lowered(topic);
-  std::string text = "Loom DE 命令面板 · 输入命令后 Enter 执行\n";
-  bool found = needle.empty();
-  for (const CommandDoc& doc : command_docs()) {
-    const std::string usage = doc.usage;
-    const std::string verb = usage.substr(0, usage.find(' '));
-    if (!needle.empty() && verb != needle) {
-      continue;
-    }
-    found = true;
-    text += usage;
-    text += "  —  ";
-    text += doc.description;
-    text += '\n';
-  }
-  if (!found) {
-    text = "没有这个命令: " + topic + "\n输入 help 查看全部命令";
-  }
-  return text;
-}
-
 }  // namespace
 
 void LoomDesktop::open_help(const std::string& topic) {
@@ -2890,6 +3127,252 @@ void LoomDesktop::close_help() {
   focus_embedded_application();
   update_header_hud();
 }
+
+namespace {
+
+std::vector<std::string> builtin_app_labels() {
+  return {"xterm", "terminal", "vim", "nano", "htop", "top", "bash", "sh",
+          "emacs", "gimp", "firefox"};
+}
+
+std::vector<std::string> split_words(const std::string& text) {
+  std::vector<std::string> words;
+  std::istringstream stream(text);
+  std::string word;
+  while (stream >> word) {
+    words.push_back(word);
+  }
+  return words;
+}
+
+}  // namespace
+
+std::vector<std::string> LoomDesktop::completion_candidates_for(
+    const std::string& buffer) const {
+  const bool trailing_space =
+      !buffer.empty() && std::isspace(static_cast<unsigned char>(buffer.back()));
+  std::vector<std::string> words = split_words(buffer);
+  std::string prefix;
+  if (!trailing_space && !words.empty()) {
+    prefix = words.back();
+    words.pop_back();
+  }
+  const std::string lowered_prefix = lowered(prefix);
+
+  auto matches = [&lowered_prefix](const std::vector<std::string>& values) {
+    std::vector<std::string> out;
+    for (const std::string& value : values) {
+      if (lowered(value).rfind(lowered_prefix, 0) == 0) {
+        out.push_back(value);
+      }
+    }
+    // Shorter / more specific matches first (app before approve).
+    std::sort(out.begin(), out.end(), [](const std::string& a,
+                                         const std::string& b) {
+      if (a.size() != b.size()) {
+        return a.size() < b.size();
+      }
+      return a < b;
+    });
+    return out;
+  };
+
+  // No command yet: complete command names from the unified registry.
+  if (words.empty()) {
+    std::vector<std::string> names;
+    for (const CommandSpec& spec : command_specs()) {
+      names.emplace_back(spec.name);
+    }
+    return matches(names);
+  }
+
+  const std::string command = lowered(words.front());
+  const CommandSpec* spec = find_command_spec(command);
+  if (spec == nullptr) {
+    return {};
+  }
+
+  // Subcommand position (second word) when the command declares subcommands.
+  if (words.size() == 1 && !spec->subcommands.empty()) {
+    std::vector<std::string> names;
+    for (const CommandSub& item : spec->subcommands) {
+      names.push_back(item.name);
+    }
+    return matches(names);
+  }
+
+  // Parameter completion by declared type.
+  const std::string completer = spec->completer;
+  if (completer == "app") {
+    std::vector<std::string> names = builtin_app_labels();
+    for (const LaunchBox& box : boxes_) {
+      names.push_back(box.name);
+    }
+    names.push_back("close");
+    return matches(names);
+  }
+  if (completer == "object") {
+    std::vector<std::string> names;
+    for (const loom::object::Object& object : objects_) {
+      names.push_back(panel_base_name(object.path));
+      names.push_back(object.object_id);
+    }
+    return matches(names);
+  }
+  if (completer == "task") {
+    std::vector<std::string> names;
+    for (const loom::task::Task& task : tasks_) {
+      names.push_back(task.task_id);
+      names.push_back(task.identity);
+    }
+    return matches(names);
+  }
+  if (completer == "box") {
+    std::vector<std::string> names;
+    for (const LaunchBox& box : boxes_) {
+      names.push_back(box.name);
+    }
+    return matches(names);
+  }
+  if (completer == "box_action") {
+    if (words.size() == 1) {
+      std::vector<std::string> names;
+      for (const LaunchBox& box : boxes_) {
+        names.push_back(box.name);
+      }
+      return matches(names);
+    }
+    if (words.size() == 2) {
+      return matches({"create", "env", "cmd", "arg", "run", "show", "del"});
+    }
+    return {};
+  }
+  if (completer == "timeline") {
+    if (words.size() == 1) {
+      return matches({"replay", "zoom", "pan"});
+    }
+    if (words.size() == 2) {
+      if (words[1] == "replay") {
+        return matches({"on", "off"});
+      }
+      if (words[1] == "zoom") {
+        return matches({"in", "out"});
+      }
+      if (words[1] == "pan") {
+        return matches({"left", "right"});
+      }
+    }
+    return {};
+  }
+  if (completer == "history") {
+    if (words.size() == 1) {
+      return matches({"object", "task"});
+    }
+    return {};
+  }
+  if (completer == "layout_region") {
+    if (words.size() == 1) {
+      return matches({"header", "navigation", "central", "context", "timeline"});
+    }
+    return {};
+  }
+  if (completer == "style") {
+    return matches({"dark", "neon", "paper"});
+  }
+  if (completer == "speed") {
+    return matches({"off", "slow", "normal", "fast"});
+  }
+  if (completer == "central") {
+    return matches({"full", "half"});
+  }
+  if (completer == "dock") {
+    return matches({"left", "center", "right"});
+  }
+  if (completer == "color") {
+    if (words.size() == 1) {
+      return matches({"bg", "grid", "node", "warn", "alert", "reset"});
+    }
+    return {};
+  }
+  if (completer == "path") {
+    // File-system completion for the current token.
+    std::string base = prefix.empty() ? std::string(".") : prefix;
+    std::string dir = ".";
+    std::string leaf = base;
+    const std::size_t slash = base.find_last_of('/');
+    if (slash != std::string::npos) {
+      dir = base.substr(0, slash);
+      if (dir.empty()) {
+        dir = "/";
+      }
+      leaf = base.substr(slash + 1);
+    }
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(dir, ec)) {
+      const std::string name = entry.path().filename().string();
+      if (lowered(name).rfind(lowered(leaf), 0) == 0) {
+        names.push_back(name);
+      }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+  }
+  return {};
+}
+
+void LoomDesktop::show_completion_candidates() {
+  std::string text = "补全候选: ";
+  for (std::size_t index = 0; index < completion_candidates_.size(); ++index) {
+    if (index != 0) {
+      text += " · ";
+    }
+    if (index == completion_index_) {
+      text += "[" + completion_candidates_[index] + "]";
+    } else {
+      text += completion_candidates_[index];
+    }
+  }
+  header_message_ = text;
+  header_message_until_ = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(6);
+  update_header_hud();
+}
+
+void LoomDesktop::apply_completion(const std::string& buffer) {
+  completion_candidates_ = completion_candidates_for(buffer);
+  completion_index_ = 0;
+  completion_base_ = buffer;
+  completion_prefix_.clear();
+  if (completion_candidates_.empty()) {
+    completion_candidates_.clear();
+    return;
+  }
+  const bool trailing_space =
+      !buffer.empty() && std::isspace(static_cast<unsigned char>(buffer.back()));
+  std::vector<std::string> words = split_words(buffer);
+  std::string prefix;
+  if (!trailing_space && !words.empty()) {
+    prefix = words.back();
+    words.pop_back();
+  }
+  completion_prefix_ = prefix;
+  if (completion_candidates_.size() == 1) {
+    std::string rebuilt;
+    for (const std::string& word : words) {
+      rebuilt += word;
+      rebuilt += ' ';
+    }
+    rebuilt += completion_candidates_.front();
+    command_buffer_ = rebuilt;
+    completion_candidates_.clear();
+    update_command_hud();
+    return;
+  }
+  show_completion_candidates();
+}
+
 
 void LoomDesktop::run_desktop_command(const std::string& line) {
   if (logger_) {
@@ -4095,6 +4578,21 @@ void LoomDesktop::update_header_hud() {
     text = help_text(help_topic_);
   } else if (command_mode_) {
     text = "> " + command_buffer_ + "_";
+    if (!completion_candidates_.empty()) {
+      text += "   [";
+      for (std::size_t index = 0; index < completion_candidates_.size();
+           ++index) {
+        if (index != 0) {
+          text += " · ";
+        }
+        if (index == completion_index_) {
+          text += "»" + completion_candidates_[index] + "«";
+        } else {
+          text += completion_candidates_[index];
+        }
+      }
+      text += "]";
+    }
   } else if (std::chrono::steady_clock::now() < header_message_until_ &&
              !header_message_.empty()) {
     text = header_message_;
@@ -4125,6 +4623,15 @@ void LoomDesktop::handle_desktop_key(XEvent& event) {
     }
     if (keysym == XK_Return || keysym == XK_KP_Enter) {
       const std::string line = command_buffer_;
+      if (!line.empty()) {
+        command_history_.push_back(line);
+        if (command_history_.size() > 200) {
+          command_history_.erase(command_history_.begin());
+        }
+      }
+      history_cursor_ = -1;
+      history_draft_.clear();
+      completion_candidates_.clear();
       leave_command_mode();
       exec_command(line);
       return;
@@ -4133,14 +4640,92 @@ void LoomDesktop::handle_desktop_key(XEvent& event) {
       if (!command_buffer_.empty()) {
         command_buffer_.pop_back();
       }
+      completion_candidates_.clear();
+      update_command_hud();
+      return;
+    }
+    if (keysym == XK_Tab) {
+      if (completion_candidates_.empty()) {
+        apply_completion(command_buffer_);
+      } else if (completion_candidates_.size() > 1) {
+        // Cycle through candidates on repeated Tab.
+        completion_index_ =
+            (completion_index_ + 1) % completion_candidates_.size();
+        std::vector<std::string> words = split_words(completion_base_);
+        const bool trailing_space =
+            !completion_base_.empty() &&
+            std::isspace(static_cast<unsigned char>(completion_base_.back()));
+        if (!trailing_space && !words.empty()) {
+          words.pop_back();
+        }
+        std::string rebuilt;
+        for (const std::string& word : words) {
+          rebuilt += word;
+          rebuilt += ' ';
+        }
+        rebuilt += completion_candidates_[completion_index_];
+        command_buffer_ = rebuilt;
+        show_completion_candidates();
+      }
+      update_command_hud();
+      return;
+    }
+    if (keysym == XK_Up || keysym == XK_Down) {
+      if (command_history_.empty()) {
+        return;
+      }
+      if (keysym == XK_Up) {
+        if (history_cursor_ < 0) {
+          history_draft_ = command_buffer_;
+          history_cursor_ = static_cast<int>(command_history_.size()) - 1;
+        } else if (history_cursor_ > 0) {
+          --history_cursor_;
+        }
+      } else {
+        if (history_cursor_ >= 0) {
+          ++history_cursor_;
+          if (history_cursor_ >= static_cast<int>(command_history_.size())) {
+            history_cursor_ = -1;
+            command_buffer_ = history_draft_;
+            update_command_hud();
+            return;
+          }
+        }
+      }
+      if (history_cursor_ >= 0 &&
+          history_cursor_ < static_cast<int>(command_history_.size())) {
+        command_buffer_ = command_history_[history_cursor_];
+      }
+      completion_candidates_.clear();
       update_command_hud();
       return;
     }
     char buffer[8] = {};
     XLookupString(const_cast<XKeyEvent*>(&event.xkey), buffer, sizeof(buffer),
                   nullptr, nullptr);
+    if (buffer[0] == '?') {
+      // `?` is a help trigger when it starts the line or follows a space;
+      // otherwise it is inserted as ordinary text (e.g. a search pattern).
+      const bool trigger =
+          command_buffer_.empty() ||
+          std::isspace(static_cast<unsigned char>(command_buffer_.back()));
+      if (trigger) {
+        std::vector<std::string> words = split_words(command_buffer_);
+        std::string topic;
+        if (!words.empty()) {
+          topic = words.front();
+          if (words.size() > 1) {
+            topic += ' ' + words.back();
+          }
+        }
+        leave_command_mode();
+        open_help(topic);
+        return;
+      }
+    }
     if (buffer[0] >= 0x20 && buffer[0] < 0x7f) {
       command_buffer_.push_back(buffer[0]);
+      completion_candidates_.clear();
     }
     update_command_hud();
     return;
@@ -4389,12 +4974,21 @@ void LoomDesktop::sync_embedded_applications() {
           // The embedded application closed itself; forget it so the next
           // session does not try to restore a dead program.
           central_app_.clear();
+          const int64_t end_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count();
           for (AppRun& run : app_runs_) {
             if (run.end_ms == 0) {
-              run.end_ms =
-                  std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count();
+              run.end_ms = end_ms;
+              run.status = "Exited";
+              run.exit_reason = "window closed";
+              record_event("app.lifecycle",
+                           "end activity_id=" + run.activity_id +
+                               " app=" + run.label +
+                               " pid=" + std::to_string(run.pid) +
+                               " end_ms=" + std::to_string(end_ms) +
+                               " status=Exited reason=window-closed");
             }
           }
           record_event("desktop.app", "exit");
@@ -4526,7 +5120,15 @@ void LoomDesktop::close_embedded_applications() {
     for (AppRun& run : app_runs_) {
       if (run.end_ms == 0) {
         run.end_ms = end_ms;
+        run.status = "Exited";
+        run.exit_reason = "user close";
         closed_run = true;
+        record_event("app.lifecycle",
+                     "end activity_id=" + run.activity_id +
+                         " app=" + run.label +
+                         " pid=" + std::to_string(run.pid) +
+                         " end_ms=" + std::to_string(end_ms) +
+                         " status=Exited reason=user-close");
       }
     }
     if (closed_run) {
@@ -4708,6 +5310,10 @@ void LoomDesktop::embed_application(const std::string& label) {
                       std::to_string(pid) + "); startup failed, no embed");
       }
     }
+    record_event("app.lifecycle",
+                 "start activity_id=act-failed-" + std::to_string(pid) +
+                     " app=" + label + " pid=" + std::to_string(pid) +
+                     " session=" + session_id_ + " status=Crashed reason=no-window");
     return;
   }
 
@@ -4792,7 +5398,22 @@ void LoomDesktop::embed_application(const std::string& label) {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count();
-    app_runs_.push_back({label, start_ms, 0});
+    AppRun run;
+    run.activity_id = "act-" + std::to_string(start_ms) + "-" +
+                      std::to_string(++event_counter_);
+    run.label = label;
+    run.pid = pid;
+    run.window_id = static_cast<uint64_t>(target);
+    run.start_ms = start_ms;
+    run.end_ms = 0;
+    run.status = "Running";
+    run.session_id = session_id_;
+    app_runs_.push_back(run);
+    record_event("app.lifecycle",
+                 "start activity_id=" + run.activity_id + " app=" + label +
+                     " pid=" + std::to_string(pid) +
+                     " window=" + std::to_string(run.window_id) +
+                     " session=" + session_id_ + " status=Running");
   }
   record_event("desktop.app", "app=" + label);
   if (logger_) {

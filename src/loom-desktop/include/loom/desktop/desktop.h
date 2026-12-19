@@ -75,6 +75,22 @@ struct LayoutContainer {
 // are tracked for safe teardown on exit (never kill unrelated processes).
 class LoomDesktop {
  public:
+  // Embedded application run: one independent activity interval per launch.
+  // Lifecycle state is persisted through the shared EventStore
+  // (`app.lifecycle` events) and restored on boot so history survives
+  // restarts.
+  struct AppRun {
+    std::string activity_id;
+    std::string label;
+    pid_t pid = 0;
+    uint64_t window_id = 0;
+    int64_t start_ms = 0;
+    int64_t end_ms = 0;
+    std::string status;  // Starting|Running|Exited|Crashed|Unknown
+    std::string exit_reason;
+    std::string session_id;
+  };
+
   explicit LoomDesktop(const DesktopConfig& config, Logging* logger = nullptr);
   ~LoomDesktop();
 
@@ -270,6 +286,11 @@ class LoomDesktop {
   void exec_command(const std::string& line);
   void enter_command_mode();
 
+  // Diagnostics / tests: unified command registry and lifecycle intervals.
+  std::vector<std::string> command_names() const;
+  std::string command_help_text(const std::string& topic) const;
+  const std::vector<AppRun>& app_runs() const { return app_runs_; }
+
  private:
   void create_container(LayoutContainer& target);
   void application_rect(int& x, int& y, int& w, int& h) const;
@@ -293,6 +314,18 @@ class LoomDesktop {
   void update_command_hud();
   void run_desktop_command(const std::string& line);
   void reload_content();
+  // Rebuilds app_runs_ from persisted `app.lifecycle` events (boot recovery).
+  void restore_app_runs();
+  // Closes the open activity interval for `activity_id` and persists it.
+  void close_app_run(const std::string& activity_id,
+                     const std::string& status,
+                     const std::string& reason);
+  // Command completion: returns candidates for the current buffer and applies
+  // the selected one. Completion is derived from the unified command specs.
+  std::vector<std::string> completion_candidates_for(
+      const std::string& buffer) const;
+  void apply_completion(const std::string& buffer);
+  void show_completion_candidates();
   void apply_theme(int theme);
   std::string record_event(const std::string& type, const std::string& payload,
                            loom::platform::Severity severity =
@@ -432,20 +465,25 @@ class LoomDesktop {
       int shape = 0;
     };
     std::vector<MarkState> marks;
+    int lane_count = 1;
   };
   TimelineViewState timeline_;
   loom::platform::EventStore* event_store_ = nullptr;
   double last_timeline_elapsed_ = 0.0;
 
-  // Embedded application runs shown as intervals on the timeline (one
-  // interval per launch, closed on exit/close). Kept in memory for the
-  // session; the event store records the audit trail separately.
-  struct AppRun {
-    std::string label;
-    int64_t start_ms = 0;
-    int64_t end_ms = 0;
-  };
+  // Lifecycle intervals (one per launch) and the current session id.
   std::vector<AppRun> app_runs_;
+  std::string session_id_;
+
+
+  // Command-line completion / history state (single source: command specs).
+  std::vector<std::string> completion_candidates_;
+  std::size_t completion_index_ = 0;
+  std::string completion_base_;
+  std::string completion_prefix_;
+  std::vector<std::string> command_history_;
+  int history_cursor_ = -1;
+  std::string history_draft_;
 
   // Region content sources and the bounded workspace scan root.
   loom::object::ObjectStore* object_store_ = nullptr;
