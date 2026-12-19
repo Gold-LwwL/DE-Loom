@@ -1,5 +1,5 @@
-build/
-build-asan/
+/build/
+/build-asan/
 __pycache__/
 *.swp
 *.swo
@@ -8,7 +8,6 @@ tools/loom_http_desktop.py
 *.o
 *.obj
 *.a
-Testing/
-/TASK.md
-/TASK1.md
+/Testing/
+/TASK?.md
 /loom-inventory.sh
