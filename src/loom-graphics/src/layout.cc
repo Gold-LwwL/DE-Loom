@@ -8,13 +8,22 @@ namespace loom::graphics {
 LayoutEngine LayoutEngine::default_profile() {
   LayoutEngine engine;
   engine.regions_ = {
-      {"top", RegionSide::Top, 30, 12},
-      {"left", RegionSide::Left, 160, 64},
-      {"center", RegionSide::Center, 0, 0},
-      {"right", RegionSide::Right, 280, 120},
-      {"bottom", RegionSide::Bottom, 200, 120},
+      {"top", RegionSide::Top, default_size("top"), 12},
+      {"left", RegionSide::Left, default_size("left"), 64},
+      {"center", RegionSide::Center, default_size("center"), 0},
+      {"right", RegionSide::Right, default_size("right"), 120},
+      {"bottom", RegionSide::Bottom, default_size("bottom"), 120},
   };
   return engine;
+}
+
+int LayoutEngine::default_size(const std::string& name) {
+  if (name == "top") return 30;
+  if (name == "left") return 160;
+  if (name == "center") return 0;
+  if (name == "right") return 280;
+  if (name == "bottom") return 200;
+  return 0;
 }
 
 LayoutEngine::LayoutEngine() = default;

@@ -335,6 +335,11 @@ class LoomDesktop {
   const std::map<std::string, std::vector<std::string>>& app_args() const {
     return app_args_;
   }
+  // HUD text reference: the font size used for the central command/help
+  // output and the current pagination state (0-based page / total pages).
+  int hud_text_font_size() const { return hud_text_font_size_; }
+  int hud_page() const { return hud_page_; }
+  int hud_page_count() const { return hud_page_count_; }
   // Per-application environment variables (KEY=VALUE pairs).
   const std::map<std::string, std::vector<std::pair<std::string, std::string>>>&
   app_envs() const {
@@ -365,7 +370,11 @@ class LoomDesktop {
   // Multi-line variant used by the central command/help output area.
   bool make_text_block_texture(const std::vector<std::string>& lines,
                                std::vector<uint8_t>& rgba, int& width,
-                               int& height);
+                               int& height, int max_text_w);
+  bool measure_text_block(const std::vector<std::string>& lines,
+                          int max_text_w, std::vector<int>& line_heights,
+                          int& max_w, int& total_h) const;
+  void change_hud_page(int delta);
   void build_panel_scene(int index, graphics3d::Scene& scene,
                          graphics3d::Camera& camera);
   void update_panel_scene(int index, double time_seconds);
@@ -610,6 +619,9 @@ class LoomDesktop {
   int saved_header_height_ = 30;
   int theme_ = 0;
   int font_size_ = 14;
+  int hud_text_font_size_ = 14;
+  int hud_page_ = 0;
+  int hud_page_count_ = 1;
   double camera_speed_scale_ = 1.0;
   float override_colors_[5][3] = {};
   bool override_active_[5] = {};
@@ -621,6 +633,8 @@ class LoomDesktop {
   // Per-application environment variables (KEY=VALUE pairs).
   std::map<std::string, std::vector<std::pair<std::string, std::string>>>
       app_envs_;
+  // Pending board sizes loaded from the profile before create_layout().
+  std::map<std::string, int> board_sizes_;
   std::string profile_path_;
   std::thread scheduler_thread_;
   std::atomic<bool> scheduler_running_{false};

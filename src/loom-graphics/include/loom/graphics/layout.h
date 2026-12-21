@@ -45,6 +45,10 @@ class LayoutEngine {
   // bottom timeline.
   static LayoutEngine default_profile();
 
+  // Default preferred thickness for a structural region name (top/left/
+  // center/right/bottom). Center is 0 because it takes the remaining space.
+  static int default_size(const std::string& name);
+
   // Resizes the available area and recomputes rectangles.
   void resize(int width, int height);
   int width() const { return width_; }

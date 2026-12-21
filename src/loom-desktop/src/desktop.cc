@@ -86,6 +86,32 @@ constexpr const char* kLayoutNames[5] = {"header", "navigation", "central",
 constexpr const char* kEngineRegionNames[5] = {"top", "left", "center", "right",
                                                 "bottom"};
 
+constexpr int kTextBlockPadding = 8;
+constexpr int kTextBlockLineGap = 4;
+
+std::vector<std::pair<std::size_t, std::size_t>> paginate_text_lines(
+    const std::vector<int>& line_heights, int max_height) {
+  std::vector<std::pair<std::size_t, std::size_t>> pages;
+  if (line_heights.empty()) {
+    pages.emplace_back(0, 0);
+    return pages;
+  }
+  std::size_t start = 0;
+  int used = kTextBlockPadding * 2;
+  for (std::size_t index = 0; index < line_heights.size(); ++index) {
+    const int line_h = line_heights[index];
+    const int gap = index + 1 < line_heights.size() ? kTextBlockLineGap : 0;
+    if (used + line_h + gap > max_height && index > start) {
+      pages.emplace_back(start, index);
+      start = index;
+      used = kTextBlockPadding * 2;
+    }
+    used += line_h + gap;
+  }
+  pages.emplace_back(start, line_heights.size());
+  return pages;
+}
+
 // Monitor scan period (seconds).
 constexpr int kMonitorScanIntervalSeconds = 3;
 
@@ -463,6 +489,13 @@ void LoomDesktop::create_layout() {
   // P2 layout engine: structural layout computed from window size.
   layout_engine_ = graphics::LayoutEngine::default_profile();
   layout_engine_.resize(screen_w, screen_h);
+  for (const auto& entry : board_sizes_) {
+    if (entry.first == "center") {
+      continue;
+    }
+    layout_engine_.adjust_region(entry.first, entry.second);
+  }
+  layout_engine_.resize(screen_w, screen_h);
 
   for (int i = 0; i < 5; ++i) {
     const graphics::RegionRect rect = layout_engine_.rects()[i];
@@ -625,6 +658,24 @@ std::string engine_region_name(const std::string& name) {
   return name;
 }
 
+int board_region_index(const std::string& name) {
+  if (name == "left" || name == "navigation") return kNavigationIndex;
+  if (name == "right" || name == "context") return kContextIndex;
+  if (name == "top" || name == "header") return kHeaderIndex;
+  if (name == "bottom" || name == "timeline") return kTimelineIndex;
+  if (name == "center" || name == "central") return kCentralIndex;
+  return -1;
+}
+
+bool board_region_horizontal(int index) {
+  return index == kNavigationIndex || index == kContextIndex ||
+         index == kCentralIndex;
+}
+
+int board_region_default_size(int index) {
+  return graphics::LayoutEngine::default_size(kEngineRegionNames[index]);
+}
+
 }  // namespace
 
 bool LoomDesktop::restore_layout_region(const std::string& name) {
@@ -746,21 +797,15 @@ bool LoomDesktop::make_label_texture(const std::string& label,
   return true;
 }
 
-bool LoomDesktop::make_text_block_texture(
-    const std::vector<std::string>& lines, std::vector<uint8_t>& rgba,
-    int& width, int& height) {
+bool LoomDesktop::measure_text_block(
+    const std::vector<std::string>& lines, int max_text_w,
+    std::vector<int>& line_heights, int& max_w, int& total_h) const {
   PangoFontDescription* font = pango_font_description_new();
   if (font == nullptr) {
     return false;
   }
   pango_font_description_set_family(font, "Noto Sans CJK SC");
   pango_font_description_set_size(font, font_size_ * PANGO_SCALE);
-
-  const int padding = 8;
-  const int line_gap = 4;
-  // Keep the block inside the central panel: wrap long help lines instead of
-  // letting the HUD texture grow wider than the surface.
-  const int max_text_w = 560;
 
   cairo_surface_t* measure =
       cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
@@ -770,9 +815,9 @@ bool LoomDesktop::make_text_block_texture(
   pango_layout_set_width(layout, max_text_w * PANGO_SCALE);
   pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
 
-  int max_w = 0;
-  std::vector<int> line_heights;
   line_heights.reserve(lines.size());
+  max_w = 0;
+  total_h = kTextBlockPadding * 2;
   for (const std::string& line : lines) {
     pango_layout_set_text(layout, line.c_str(), -1);
     int text_w = 0;
@@ -780,25 +825,33 @@ bool LoomDesktop::make_text_block_texture(
     pango_layout_get_pixel_size(layout, &text_w, &text_h);
     max_w = std::max(max_w, text_w);
     line_heights.push_back(text_h);
+    total_h += text_h;
+    if (&line != &lines.back()) {
+      total_h += kTextBlockLineGap;
+    }
   }
   g_object_unref(layout);
   cairo_destroy(measure_cr);
   cairo_surface_destroy(measure);
+  return true;
+}
 
-  int total_h = padding * 2;
-  for (std::size_t index = 0; index < line_heights.size(); ++index) {
-    total_h += line_heights[index];
-    if (index + 1 < line_heights.size()) {
-      total_h += line_gap;
-    }
+bool LoomDesktop::make_text_block_texture(
+    const std::vector<std::string>& lines, std::vector<uint8_t>& rgba,
+    int& width, int& height, int max_text_w) {
+  std::vector<int> line_heights;
+  int max_w = 0;
+  int total_h = 0;
+  if (!measure_text_block(lines, max_text_w, line_heights, max_w, total_h)) {
+    return false;
   }
-  width = std::max(1, max_w + padding * 2);
+
+  width = std::max(1, max_w + kTextBlockPadding * 2);
   height = std::max(1, total_h);
 
   cairo_surface_t* surface =
       cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
   if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
-    pango_font_description_free(font);
     return false;
   }
   cairo_t* cr = cairo_create(surface);
@@ -806,16 +859,19 @@ bool LoomDesktop::make_text_block_texture(
   cairo_paint(cr);
   cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
   cairo_set_source_rgb(cr, 0.94, 0.96, 1.0);
-  layout = pango_cairo_create_layout(cr);
+  PangoLayout* layout = pango_cairo_create_layout(cr);
+  PangoFontDescription* font = pango_font_description_new();
+  pango_font_description_set_family(font, "Noto Sans CJK SC");
+  pango_font_description_set_size(font, font_size_ * PANGO_SCALE);
   pango_layout_set_font_description(layout, font);
   pango_layout_set_width(layout, max_text_w * PANGO_SCALE);
   pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-  int y = padding;
+  int y = kTextBlockPadding;
   for (std::size_t index = 0; index < lines.size(); ++index) {
     pango_layout_set_text(layout, lines[index].c_str(), -1);
-    cairo_move_to(cr, padding, static_cast<double>(y));
+    cairo_move_to(cr, kTextBlockPadding, static_cast<double>(y));
     pango_cairo_show_layout(cr, layout);
-    y += line_heights[index] + line_gap;
+    y += line_heights[index] + kTextBlockLineGap;
   }
   cairo_surface_flush(surface);
 
@@ -1734,6 +1790,15 @@ const std::vector<CommandSpec>& command_specs() {
         {"timeline", "layout timeline <像素>", "底部时间轴"}},
        {{"区域", "region", "header|navigation|central|context|timeline"},
         {"像素", "int", "区域尺寸"}}, "layout_region"},
+      {"board", "按区域相对调整尺寸，0 重置", "board[<区域>] width <0|±像素[px]>",
+       {{"left", "board[left] width -5[px]", "左侧导航区"},
+        {"right", "board[right] width +10[px]", "右侧上下文区"},
+        {"top", "board[top] height 0", "顶部状态区"},
+        {"bottom", "board[bottom] height -20[px]", "底部时间轴"},
+        {"center", "board[center] width -40[px]", "中央应用区"}},
+       {{"区域", "region", "left|right|top|bottom|center"},
+        {"动作", "enum", "width|wight|height|hight"},
+        {"值", "string", "0=重置，±像素，可带[px]"}}, "layout_region"},
       {"central", "中央嵌入区占满或留半", "central full|half",
        {{"full", "central full", "占满"}, {"half", "central half", "留半"}},
        {{"模式", "enum", "full|half"}}, "central"},
@@ -2519,6 +2584,12 @@ void LoomDesktop::set_profile_path(const std::string& path) {
               trimmed(value.substr(0, equals)),
               trimmed(value.substr(equals + 1)));
         }
+      } else if (key.rfind("board.", 0) == 0) {
+        const std::string region = lowered(key.substr(6));
+        const int size = std::atoi(value.c_str());
+        if (!region.empty() && size >= 0) {
+          board_sizes_[region] = size;
+        }
       } else if (key.rfind("box.", 0) == 0) {
         const std::string box_key = key.substr(4);
         const std::size_t dot = box_key.find_last_of('.');
@@ -2663,6 +2734,7 @@ void LoomDesktop::apply_color_overrides() {
 
 void LoomDesktop::apply_font_size() {
   font_size_ = std::min(40, std::max(8, font_size_));
+  hud_text_font_size_ = font_size_;
   refresh_navigation_panel();
   refresh_context_panel();
   refresh_central_panel();
@@ -2744,6 +2816,15 @@ void LoomDesktop::save_profile() {
              << env.second << "\n";
     }
   }
+  for (int index = 0; index < 5; ++index) {
+    if (index == kCentralIndex) {
+      continue;
+    }
+    const int size = (index == kHeaderIndex || index == kTimelineIndex)
+                         ? layout_[index].h
+                         : layout_[index].w;
+    output << "board." << kEngineRegionNames[index] << "=" << size << "\n";
+  }
   output.close();
 
   // Persist command history separately (commands may contain '#' or '=').
@@ -2824,6 +2905,8 @@ void LoomDesktop::poll_scheduler_completion() {
     header_message_ = report;
     header_message_until_ = std::chrono::steady_clock::now() +
                             std::chrono::seconds(8);
+    hud_page_ = 0;
+    hud_page_count_ = 1;
   }
   refresh_navigation_panel();
   refresh_context_panel();
@@ -2901,6 +2984,8 @@ void LoomDesktop::open_help(const std::string& topic) {
   saved_header_height_ =
       layout_[kHeaderIndex].h > 0 ? layout_[kHeaderIndex].h : 30;
   help_topic_ = topic;
+  hud_page_ = 0;
+  hud_page_count_ = 1;
   layout_engine_.adjust_region(kEngineRegionNames[kHeaderIndex], 262);
   sync_layout_children();
   sync_embedded_applications();
@@ -2933,6 +3018,8 @@ void LoomDesktop::close_help() {
   sync_layout_children();
   sync_embedded_applications();
   help_open_ = false;
+  hud_page_ = 0;
+  hud_page_count_ = 1;
   XUngrabKeyboard(display_.display(), CurrentTime);
   set_embedded_visible(true);
   focus_embedded_application();
@@ -3149,6 +3236,8 @@ void LoomDesktop::show_completion_candidates() {
   header_message_ = text;
   header_message_until_ = std::chrono::steady_clock::now() +
                           std::chrono::seconds(6);
+  hud_page_ = 0;
+  hud_page_count_ = 1;
   update_header_hud();
 }
 
@@ -3212,6 +3301,8 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     header_message_ = message;
     header_message_until_ = std::chrono::steady_clock::now() +
                             std::chrono::seconds(6);
+    hud_page_ = 0;
+    hud_page_count_ = 1;
     update_header_hud();
     refresh_central_panel();
   };
@@ -3289,7 +3380,8 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
         theme_ == 1 ? "neon" : theme_ == 2 ? "paper" : "dark";
     feedback("状态 · " + std::string(theme_name) + " · 速度 x" +
              std::to_string(camera_speed_scale_) + " · 扫描 " +
-             workspace_root_);
+             workspace_root_ + " · HUD字号 " +
+             std::to_string(hud_text_font_size_) + "px");
   } else if (command == "objects" || command == "search") {
     std::string query;
     std::getline(input, query);
@@ -4191,6 +4283,150 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     }
     record_event("desktop.layout", region + "=" + value);
     feedback("布局已调整: " + region + "=" + value);
+  } else if (command == "board") {
+    std::string region = bracket_attr;
+    std::string rest;
+    std::getline(input, rest);
+    rest = trimmed(rest);
+    if (region.empty()) {
+      std::istringstream tokens(rest);
+      tokens >> region;
+      region = lowered(trimmed(region));
+      std::string remainder;
+      std::getline(tokens, remainder);
+      rest = trimmed(remainder);
+    } else {
+      region = lowered(trimmed(region));
+    }
+    if (region.empty()) {
+      feedback("用法: board[<区域>] width <0|±像素[px]>");
+      return;
+    }
+    const int index = board_region_index(region);
+    if (index < 0) {
+      feedback("区域无效: " + region);
+      return;
+    }
+    std::string action;
+    std::string value;
+    {
+      std::istringstream tokens(rest);
+      tokens >> action;
+      action = lowered(trimmed(action));
+      tokens >> value;
+      value = trimmed(value);
+    }
+    const bool horizontal = board_region_horizontal(index);
+    if (action.empty()) {
+      const int size = horizontal ? layout_[index].w : layout_[index].h;
+      feedback("board " + region + " " +
+               (horizontal ? "width" : "height") + "=" +
+               std::to_string(size));
+      return;
+    }
+    const bool want_width = action == "width" || action == "wight";
+    const bool want_height = action == "height" || action == "hight";
+    if (!want_width && !want_height) {
+      feedback("动作: width|wight|height|hight");
+      return;
+    }
+    if (index != kCentralIndex && want_width != horizontal) {
+      feedback("区域 " + region + " 只支持 " +
+               (horizontal ? "width" : "height"));
+      return;
+    }
+    if (value.empty()) {
+      const int size = want_width ? layout_[index].w : layout_[index].h;
+      feedback("board " + region + " " +
+               (want_width ? "width" : "height") + "=" +
+               std::to_string(size));
+      return;
+    }
+    std::string raw = value;
+    if (raw.size() >= 4 && raw.substr(raw.size() - 4) == "[px]") {
+      raw = raw.substr(0, raw.size() - 4);
+    } else if (raw.size() >= 2 && raw.substr(raw.size() - 2) == "px") {
+      raw = raw.substr(0, raw.size() - 2);
+    }
+    if (raw.empty()) {
+      feedback("数值无效: " + value);
+      return;
+    }
+    const int delta = std::atoi(raw.c_str());
+    if (raw == "0" || raw == "+0" || raw == "-0") {
+      const int default_size = board_region_default_size(index);
+      if (index == kCentralIndex || default_size <= 0) {
+        feedback("中心区域大小由其他区域决定，请调整 left/right/top/bottom");
+        return;
+      }
+      if (!adjust_layout_region(kEngineRegionNames[index], default_size)) {
+        feedback("区域重置失败: " + region);
+        return;
+      }
+      save_profile();
+      feedback("区域已重置: " + region + "=" +
+               std::to_string(default_size));
+      return;
+    }
+    if (delta == 0) {
+      feedback("增量不能为 0");
+      return;
+    }
+    if (index == kCentralIndex) {
+      if (want_width) {
+        int remaining = delta;
+        int right_new = layout_[kContextIndex].w - remaining;
+        const int right_min = 120;
+        if (right_new < right_min) {
+          remaining -= (layout_[kContextIndex].w - right_min);
+          right_new = right_min;
+        }
+        if (right_new != layout_[kContextIndex].w) {
+          adjust_layout_region(kEngineRegionNames[kContextIndex], right_new);
+        }
+        if (remaining > 0) {
+          const int left_new = layout_[kNavigationIndex].w - remaining;
+          if (left_new >= 64) {
+            adjust_layout_region(kEngineRegionNames[kNavigationIndex],
+                                 left_new);
+          }
+        }
+      } else {
+        int remaining = delta;
+        int bottom_new = layout_[kTimelineIndex].h - remaining;
+        const int bottom_min = 120;
+        if (bottom_new < bottom_min) {
+          remaining -= (layout_[kTimelineIndex].h - bottom_min);
+          bottom_new = bottom_min;
+        }
+        if (bottom_new != layout_[kTimelineIndex].h) {
+          adjust_layout_region(kEngineRegionNames[kTimelineIndex],
+                               bottom_new);
+        }
+        if (remaining > 0) {
+          const int top_new = layout_[kHeaderIndex].h - remaining;
+          if (top_new >= 12) {
+            adjust_layout_region(kEngineRegionNames[kHeaderIndex], top_new);
+          }
+        }
+      }
+    } else {
+      const int current = want_width ? layout_[index].w : layout_[index].h;
+      int target = current + delta;
+      const int min_size = 24;
+      if (target < min_size) {
+        target = min_size;
+      }
+      if (!adjust_layout_region(kEngineRegionNames[index], target)) {
+        feedback("区域调整失败: " + region);
+        return;
+      }
+    }
+    save_profile();
+    const int new_size = want_width ? layout_[index].w : layout_[index].h;
+    feedback("区域已调整: " + region + " " +
+             (want_width ? "width" : "height") + "=" +
+             std::to_string(new_size));
   } else if (command == "central") {
     std::string mode;
     input >> mode;
@@ -4609,14 +4845,67 @@ void LoomDesktop::update_central_command_hud() {
     return;
   }
 
+  const int panel_w = layout_[kCentralIndex].w > 0
+                          ? layout_[kCentralIndex].w
+                          : 584;
+  const int panel_h = layout_[kCentralIndex].h > 0
+                          ? layout_[kCentralIndex].h
+                          : 538;
+  const int max_text_w = std::max(200, panel_w - 24);
+  const int footer_h = font_size_ + 8;
+  const int max_text_h = std::max(120, panel_h - footer_h - 16);
+
+  std::vector<int> line_heights;
+  int measured_w = 0;
+  int measured_h = 0;
+  if (!measure_text_block(lines, max_text_w, line_heights, measured_w,
+                          measured_h)) {
+    return;
+  }
+  const auto pages = paginate_text_lines(line_heights, max_text_h);
+  hud_page_count_ = static_cast<int>(pages.size());
+  if (hud_page_ < 0) {
+    hud_page_ = 0;
+  }
+  if (hud_page_ >= hud_page_count_) {
+    hud_page_ = hud_page_count_ - 1;
+  }
+  const auto& page = pages[static_cast<std::size_t>(hud_page_)];
+  std::vector<std::string> page_lines(
+      lines.begin() + static_cast<std::ptrdiff_t>(page.first),
+      lines.begin() + static_cast<std::ptrdiff_t>(page.second));
+  if (hud_page_count_ > 1) {
+    page_lines.push_back("— 第 " + std::to_string(hud_page_ + 1) + "/" +
+                         std::to_string(hud_page_count_) +
+                         " 页 · PageUp/PageDown —");
+  }
+  hud_text_font_size_ = font_size_;
+
   // The detailed command output replaces the 3D scene while it is active.
   panel.scene.clear();
   std::vector<uint8_t> rgba;
   int width = 0;
   int height = 0;
-  if (make_text_block_texture(lines, rgba, width, height)) {
+  if (make_text_block_texture(page_lines, rgba, width, height, max_text_w)) {
     panel.renderer->set_hud_texture(rgba.data(), width, height);
   }
+}
+
+void LoomDesktop::change_hud_page(int delta) {
+  if (hud_page_count_ <= 1) {
+    return;
+  }
+  int page = hud_page_ + delta;
+  page = std::max(0, std::min(hud_page_count_ - 1, page));
+  if (page == hud_page_) {
+    return;
+  }
+  hud_page_ = page;
+  if (!header_message_.empty()) {
+    header_message_until_ = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(6);
+  }
+  refresh_central_panel();
 }
 
 void LoomDesktop::refresh_central_panel() {
@@ -4837,9 +5126,32 @@ void LoomDesktop::handle_desktop_key(XEvent& event) {
   if (help_open_) {
     const KeySym help_keysym =
         XLookupKeysym(const_cast<XKeyEvent*>(&event.xkey), 0);
+    if (help_keysym == XK_Page_Up || help_keysym == XK_KP_Page_Up) {
+      change_hud_page(-1);
+      return;
+    }
+    if (help_keysym == XK_Page_Down || help_keysym == XK_KP_Page_Down) {
+      change_hud_page(1);
+      return;
+    }
     if (help_keysym == XK_Escape || help_keysym == XK_Return ||
         help_keysym == XK_KP_Enter) {
       close_help();
+      return;
+    }
+  }
+  const KeySym feedback_keysym =
+      XLookupKeysym(const_cast<XKeyEvent*>(&event.xkey), 0);
+  if (std::chrono::steady_clock::now() < header_message_until_ &&
+      !header_message_.empty()) {
+    if (feedback_keysym == XK_Page_Up || feedback_keysym == XK_KP_Page_Up ||
+        feedback_keysym == XK_Up) {
+      change_hud_page(-1);
+      return;
+    }
+    if (feedback_keysym == XK_Page_Down || feedback_keysym == XK_KP_Page_Down ||
+        feedback_keysym == XK_Down) {
+      change_hud_page(1);
       return;
     }
   }

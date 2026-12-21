@@ -362,7 +362,7 @@ void SpatialRenderer::set_hud_texture(const uint8_t* rgba, int width,
   hud_data_.assign(rgba, rgba + static_cast<size_t>(width) * height * 4);
   hud_width_ = width;
   hud_height_ = height;
-  hud_target_height_ = std::min(320, std::max(12, height));
+  hud_target_height_ = std::min(512, std::max(12, height));
   hud_dirty_ = true;
 }
 
