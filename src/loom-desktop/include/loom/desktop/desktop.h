@@ -142,7 +142,8 @@ class LoomDesktop {
   // Launches an embedded application by label (e.g. "xterm", "emacs") and
   // reparents its window into the central container; registers the launched
   // process with the policy. Application switching (P0-C).
-  void embed_application(const std::string& label);
+  void embed_application(const std::string& label,
+                         const std::vector<std::string>& launch_args = {});
 
   // Embeds the application recorded in the profile (`central_app`), if any.
   // Used at startup so the central viewport restores the user's choice

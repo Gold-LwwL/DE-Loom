@@ -1701,13 +1701,14 @@ const std::vector<CommandSpec>& command_specs() {
             {"对象ID", "object", "目标对象"},
             {"关系", "string", "可选：关系名"}}, "object"},
       {"app", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭；args 配置启动参数",
-       "app <名称|close|args>",
+       "app <名称> [参数...] | app close | app args <名称> [参数...]",
        {{"close", "app close", "关闭当前嵌入应用"},
         {"args", "app args <名称> [参数...]", "配置/查看应用启动参数"},
         {"xterm", "app xterm", "嵌入 xterm"},
-        {"vim", "app vim", "嵌入 vim"},
+        {"vim", "app vim -v file.c", "嵌入 GUI vim 并传入参数"},
         {"emacs", "app emacs", "嵌入 emacs"}},
-       {{"名称", "app", "应用名或 close"}}, "app"},
+       {{"名称", "app", "应用名或 close"},
+        {"参数", "string", "可选：一次性启动参数（如 -v file.c）"}}, "app"},
       {"close", "关闭当前嵌入应用（等价 app close，快捷键 F8）", "close",
        {}, {}, "none"},
       {"apps", "列出可嵌入的内置应用", "apps", {}, {}, "none"},
@@ -3727,12 +3728,23 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     feedback("已关闭中央嵌入应用");
     return;
   } else if (command == "app") {
-    std::string label;
-    std::getline(input, label);
-    label = trimmed(lowered(label));
-    if (label.empty()) {
-      feedback("用法: app <名称> | app close | app args <名称> [参数...]");
+    std::string rest;
+    std::getline(input, rest);
+    rest = trimmed(rest);
+    if (rest.empty()) {
+      feedback("用法: app <名称> [参数...] | app close | app args <名称> [参数...]");
       return;
+    }
+    // Split the first token (app name) from the remaining one-shot args so
+    // `app vim -v file.c` launches vim with those arguments.
+    std::istringstream app_input(rest);
+    std::string label;
+    app_input >> label;
+    label = lowered(label);
+    std::vector<std::string> rest_tokens;
+    std::string token;
+    while (app_input >> token) {
+      rest_tokens.push_back(token);
     }
     if (label == "close" || label == "none") {
       close_embedded_applications();
@@ -3744,20 +3756,14 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     // P8.9: `app args <name> [args...]` configures per-application launch
     // arguments. With no args it shows the current value; `clear` restores
     // the built-in defaults.
-    if (label.rfind("args ", 0) == 0) {
-      std::istringstream args_input(label.substr(5));
-      std::string app_name;
-      args_input >> app_name;
-      app_name = trimmed(lowered(app_name));
-      if (app_name.empty()) {
+    if (label == "args") {
+      if (rest_tokens.empty()) {
         feedback("用法: app args <名称> [参数...] | app args <名称> clear");
         return;
       }
-      std::vector<std::string> args;
-      std::string token;
-      while (args_input >> token) {
-        args.push_back(token);
-      }
+      const std::string app_name = lowered(rest_tokens.front());
+      std::vector<std::string> args(rest_tokens.begin() + 1,
+                                    rest_tokens.end());
       if (args.empty()) {
         const auto it = app_args_.find(app_name);
         if (it == app_args_.end()) {
@@ -3788,10 +3794,16 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       feedback("app args " + app_name + " = " + joined);
       return;
     }
-    embed_application(label);
+    embed_application(label, rest_tokens);
     central_app_ = label;
     save_profile();
-    feedback("已请求嵌入应用: " + label);
+    std::string joined_args;
+    for (const std::string& arg : rest_tokens) {
+      if (!joined_args.empty()) joined_args += " ";
+      joined_args += arg;
+    }
+    feedback("已请求嵌入应用: " + label +
+             (joined_args.empty() ? std::string() : " " + joined_args));
   } else if (command == "apps") {
     feedback("内置应用: xterm · vim · nano · htop · top · bash · emacs · gimp · firefox");
   } else if (command == "boxes") {
@@ -5095,11 +5107,37 @@ struct AppLaunchSpec {
   const char* arg2;
 };
 
+// Returns true when `name` resolves to an executable on PATH.
+bool program_in_path(const char* name) {
+  const char* path_env = std::getenv("PATH");
+  if (path_env == nullptr || path_env[0] == '\0') {
+    return false;
+  }
+  std::string paths(path_env);
+  std::size_t start = 0;
+  while (start <= paths.size()) {
+    const std::size_t end = paths.find(':', start);
+    const std::string dir = paths.substr(
+        start, end == std::string::npos ? std::string::npos : end - start);
+    if (!dir.empty()) {
+      const std::string full = dir + "/" + name;
+      if (access(full.c_str(), X_OK) == 0) {
+        return true;
+      }
+    }
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return false;
+}
+
 const AppLaunchSpec* find_app_launch(const std::string& label) {
   static const AppLaunchSpec kApps[] = {
       {"xterm", "xterm", nullptr, nullptr},
       {"terminal", "xterm", nullptr, nullptr},
-      {"vim", "xterm", "-e", "vim"},
+      {"vim", "gvim", nullptr, nullptr},
       {"nano", "xterm", "-e", "nano"},
       {"htop", "xterm", "-e", "htop"},
       {"top", "xterm", "-e", "top"},
@@ -5145,7 +5183,8 @@ std::vector<std::string> default_app_args(const std::string& label) {
 // Discovery uses precise PID matching by the launched process; on failure the
 // application is simply not tracked. Launched processes are always
 // registered for safe teardown on exit via EmbeddingPolicy.
-void LoomDesktop::embed_application(const std::string& label) {
+void LoomDesktop::embed_application(const std::string& label,
+                                    const std::vector<std::string>& launch_args) {
   Display* dpy = display_.display();
 
   pid_t pid = fork();
@@ -5172,6 +5211,13 @@ void LoomDesktop::embed_application(const std::string& label) {
           extra_args.push_back(spec->arg2);
         }
       }
+      // GUI vim is preferred (no terminal in the way, so `:` and the leader
+      // key reach vim directly). When gvim is not installed, fall back to the
+      // terminal wrapper so the editor still opens.
+      if (label == "vim" && program == "gvim" && !program_in_path("gvim")) {
+        program = "xterm";
+        extra_args.insert(extra_args.begin(), {"-e", "vim"});
+      }
       // P8.9: user-configured arguments override the built-in defaults.
       const auto args_it = app_args_.find(label);
       if (args_it != app_args_.end()) {
@@ -5181,6 +5227,10 @@ void LoomDesktop::embed_application(const std::string& label) {
         const std::vector<std::string> defaults = default_app_args(label);
         extra_args.insert(extra_args.end(), defaults.begin(), defaults.end());
       }
+      // One-shot arguments from `app <name> [args...]` are appended last so
+      // they can override or extend the persistent/default arguments.
+      extra_args.insert(extra_args.end(), launch_args.begin(),
+                        launch_args.end());
     }
     for (const auto& env : envs) {
       setenv(env.first.c_str(), env.second.c_str(), 1);
