@@ -12,10 +12,12 @@ add_executable(loom-objects loom_objects.cc)
 add_executable(loom-schedule-cli loom_schedule.cc)
 add_executable(loom-editor-cli loom_editor.cc)
 add_executable(loom-integration-cli loom_integration.cc)
+add_executable(loom-manual-cli loom_manual.cc)
 
 target_link_libraries(loom-schedule-cli PRIVATE loom-schedule)
 target_link_libraries(loom-editor-cli PRIVATE loom-editor)
 target_link_libraries(loom-integration-cli PRIVATE loom-integration)
+target_link_libraries(loom-manual-cli PRIVATE loom-manual)
 
 target_include_directories(x11-basic-window PRIVATE loom-x11)
 target_include_directories(reparent-test PRIVATE loom-x11)

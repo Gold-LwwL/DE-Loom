@@ -50,6 +50,19 @@ Environment（DE）项目。它以统一桌面空间、对象模型、时间轴�
 -   `docs/14-SECURITY-AND-RECOVERY.md`：权限、安全和故障恢复。
 -   `tasks/`：分阶段实施任务和验收标准。
 
+## 手册
+
+项目内置 Markdown 手册，源文件位于 `manual/`。桌面中按 `F1` 输入
+`manual` 即可在中央区域阅读，`PageUp` / `PageDown` 翻页，`Esc` 关闭。
+
+生成 HTML 手册：
+
+```bash
+./build/tools/loom-manual-cli build manual build/manual-html
+```
+
+输出 `index.html`、每章独立页面、单页合订本 `manual.html` 和 `style.css`。
+
 ## 开发入口
 
 当前不要直接实现完整 Loom。先执行

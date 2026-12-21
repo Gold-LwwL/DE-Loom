@@ -632,10 +632,16 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
                 tick_text, 0.6, 0.7, 0.85, 0.75, 2);
     }
 
+    const double zoom_ratio =
+        static_cast<double>(kTimelineDefaultWindowMs) /
+        static_cast<double>(std::max<int64_t>(1, timeline_.window_ms));
     const std::string summary =
         "事件 " + std::to_string(events.size()) + " · 任务 " +
         std::to_string(tasks_.size()) + " · 应用 " +
-        std::to_string(app_tracks.size());
+        std::to_string(app_tracks.size()) + " · 范围 " +
+        format_clock_ms(view_left, false) + "-" +
+        format_clock_ms(view_left + timeline_.window_ms, false) + " · 缩放 " +
+        std::to_string(zoom_ratio).substr(0, 4) + "x";
     draw_text(margin, margin + 2.0, summary, 0.7, 0.8, 0.95, 0.85, 0);
 
     const int stride = cairo_image_surface_get_stride(surface);

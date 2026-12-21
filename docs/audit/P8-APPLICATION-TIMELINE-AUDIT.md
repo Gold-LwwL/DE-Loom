@@ -25,6 +25,7 @@ Date: 2026-12-21
 | P8.7 End-to-end tests A-G | DONE |
 | P8.8 Performance and resources | DONE |
 | P8.9 Delivery documentation | DONE |
+| Final Firefox acceptance | BLOCKED (Firefox not installed) |
 
 ## Source Verification
 
@@ -133,7 +134,7 @@ DISPLAY=:99 ctest --output-on-failure
 ## Test Output
 
 ```
-100% tests passed, 0 tests failed out of 28
+100% tests passed, 0 tests failed out of 29
 Total Test time (real) = 35.16 sec
 ```
 
@@ -154,8 +155,13 @@ Screenshots under `/tmp/loom-p8b/`:
 
 ## Unfinished
 
-- None for P8. `desktop.cc` is still large, but the timeline surface and
-  its data model now live in `desktop_timeline.cc`.
+- Firefox/Chromium is not installed, so the optional Firefox-specific
+  timeline demonstration is not verified.
+- TASK3 final acceptance steps 2-8 require Firefox and are therefore
+  BLOCKED in this environment. The same lifecycle is verified with xterm,
+  vim and the automated crash/recovery tests.
+- `desktop.cc` is still large, but the timeline surface and its data model
+  now live in `desktop_timeline.cc`.
 
 ## Next Phase
 

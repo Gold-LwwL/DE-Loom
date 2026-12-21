@@ -42,10 +42,10 @@
 | 功能 | 状态 | 源文件 | 类/函数 | 调用关系 | 测试 | 实际验证 | 尚存问题 |
 |---|---|---|---|---|---|---|---|
 | 五区域布局 | DONE | src/loom-desktop/src/desktop.cc | `create_layout()`、`LayoutEngine` | header/navigation/central/context/timeline | test_desktop_layout | 截图五区域完整 | 无 |
-| 3D 场景 | DONE | src/loom-graphics3d/src/renderer.cc | `SpatialRenderer` | 每个区域一个 GLX 面板 | test_graphics3d | 截图 3D 节点/网格可见 | 无 |
+| 3D 场景 | DONE | src/loom-graphics3d/src/renderer.cc | `SpatialRenderer` | 每个区域一个 GLX 面板 | test_graphics3d | 截图 3D 节点/网格可见；真实 X11 鼠标注入验证旋转/缩放/平移/选择/拖动/关系 | 无 |
 | X11 应用嵌入 | DONE | src/loom-desktop/src/desktop.cc | `embed_application()`、`ReparentEngine` | fork → PID 匹配 → reparent 到中央容器 | test_desktop_e2e | xterm/vim 嵌入中央区 | 无 |
 | 焦点边框 | DONE | src/loom-desktop/src/desktop.cc | `set_border_animated()` | 焦点在中央区时流动边框 | 手动验证 | 截图边框可见 | 无 |
-| 多显示器 | DONE | src/loom-desktop/src/desktop.cc、src/loom-graphics/src/monitors.cc | `resize_main_for_display_change()`、`simulate_display_change()`、`Monitors::detect_added/detect_removed` | 后台监控线程扫描 → `store_display_scan()` → UI 线程重排；测试钩子走同一路径 | test_persist | 合成输出触发主窗口重排 | 真实多屏硬件环境待验证 |
+| 多显示器 | PARTIAL | src/loom-desktop/src/desktop.cc、src/loom-graphics/src/monitors.cc | `resize_main_for_display_change()`、`simulate_display_change()`、`Monitors::detect_added/detect_removed` | 后台监控线程扫描 → `store_display_scan()` → UI 线程重排；测试钩子走同一路径 | test_persist | 合成输出触发主窗口重排 | 真实多屏硬件环境待验证 |
 
 ## 5. 系统模块打通
 
@@ -66,4 +66,5 @@ TASK2 的核心目标已落地：
 
 剩余问题：
 - 真实多显示器硬件环境下的端到端验证（当前用合成输出钩子验证重排路径）。
+- Firefox/Chromium 未安装，Firefox 专属时间轴演示未验证。
 - 时间轴最多显示 8 条应用轨道。

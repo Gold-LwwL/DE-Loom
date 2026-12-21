@@ -205,6 +205,16 @@ class LoomDesktop {
   // integration tests and programmatic desktop control.
   void execute_command(const std::string& line);
 
+  // Manual (Markdown book + HTML generation): opens a chapter in the central
+  // viewport, or lists chapters when `chapter` is empty.
+  void open_manual(const std::string& chapter);
+  void close_manual();
+  bool manual_open() const { return manual_open_; }
+  const std::string& manual_title() const { return manual_title_; }
+  const std::string& manual_text() const { return manual_text_; }
+  void set_manual_dir(const std::string& dir) { manual_dir_ = dir; }
+  std::string manual_dir() const;
+
   // Timeline history lookup by object or task id (events persisted in the
   // shared EventStore).
   std::vector<loom::platform::EventEnvelope> history_for(
@@ -331,6 +341,9 @@ class LoomDesktop {
 
   // Diagnostics / tests: unified command registry and lifecycle intervals.
   std::vector<std::string> command_names() const;
+  // Test/diagnostic hook: candidates for the current command buffer.
+  std::vector<std::string> command_completions(
+      const std::string& buffer) const;
   // P8.9: per-application launch arguments (empty = built-in defaults).
   const std::map<std::string, std::vector<std::string>>& app_args() const {
     return app_args_;
@@ -375,6 +388,8 @@ class LoomDesktop {
                           int max_text_w, std::vector<int>& line_heights,
                           int& max_w, int& total_h) const;
   void change_hud_page(int delta);
+  void show_feedback(const std::string& message);
+  std::string resolve_manual_dir() const;
   void build_panel_scene(int index, graphics3d::Scene& scene,
                          graphics3d::Camera& camera);
   void update_panel_scene(int index, double time_seconds);
@@ -614,6 +629,11 @@ class LoomDesktop {
   std::chrono::steady_clock::time_point header_message_until_;
   bool command_mode_ = false;
   std::string command_buffer_;
+  // Manual book state: Markdown chapters rendered in the central viewport.
+  bool manual_open_ = false;
+  std::string manual_title_;
+  std::string manual_text_;
+  std::string manual_dir_;
   bool help_open_ = false;
   std::string help_topic_;
   int saved_header_height_ = 30;

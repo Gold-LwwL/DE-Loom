@@ -82,9 +82,33 @@ int main() {
       return 1;
     }
     const std::string app_help = desktop.command_help_text("app");
-    if (app_help.find("app <名称|close>") == std::string::npos ||
+    if (app_help.find("app[<名称>]") == std::string::npos ||
         app_help.find("子命令") == std::string::npos) {
       std::printf("test_app_lifecycle: command help incomplete\n");
+      return 1;
+    }
+    const std::string timeline_help = desktop.command_help_text("timeline");
+    if (timeline_help.find("now") == std::string::npos) {
+      std::printf("test_app_lifecycle: timeline help missing now\n");
+      return 1;
+    }
+    const auto app_candidates = desktop.command_completions("ap");
+    if (!has_command(app_candidates, "app") ||
+        !has_command(app_candidates, "apps") ||
+        !has_command(app_candidates, "approve")) {
+      std::printf("test_app_lifecycle: command completion incomplete\n");
+      return 1;
+    }
+    const auto app_arg_candidates = desktop.command_completions("app ");
+    if (!has_command(app_arg_candidates, "xterm") ||
+        !has_command(app_arg_candidates, "vim")) {
+      std::printf("test_app_lifecycle: app completion incomplete\n");
+      return 1;
+    }
+    const auto timeline_candidates = desktop.command_completions("timeline ");
+    if (!has_command(timeline_candidates, "replay") ||
+        !has_command(timeline_candidates, "now")) {
+      std::printf("test_app_lifecycle: timeline completion incomplete\n");
       return 1;
     }
 

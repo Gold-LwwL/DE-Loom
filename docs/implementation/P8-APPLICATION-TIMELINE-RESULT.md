@@ -39,7 +39,7 @@ selecting an interval shows the real activity detail.
 
 ## Verification
 
-- `DISPLAY=:99 ctest`: 28/28 passed.
+- `DISPLAY=:99 ctest`: 29/29 passed.
 - Real X11 session on `:99` with `loom-desktop`:
   - xterm and vim each render an independent track.
   - Clicking an interval shows PID, window id, start, end, duration,
@@ -52,5 +52,11 @@ selecting an interval shows the real activity detail.
 
 ## Known Limits
 
+- TASK3 final acceptance requires Firefox. Firefox/Chromium is not installed
+  and cannot be downloaded in this environment, so that specific acceptance
+  is BLOCKED. The same lifecycle is verified with xterm, vim, crash recovery
+  and restart recovery.
+- Firefox/Chromium is not installed, so the optional Firefox-specific
+  timeline demonstration is not verified.
 - `desktop.cc` still contains the command and embedding code; only the
   timeline surface and data model were split out.

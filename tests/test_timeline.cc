@@ -121,10 +121,22 @@ int main() {
     return 1;
   }
 
+  // Launch #3: a different application must get its own track.
+  desktop.exec_command("app vim");
+  if (!wait_for_runs(desktop, 3, 8000)) {
+    std::printf("test_timeline: vim run not created\n");
+    return 1;
+  }
+  desktop.exec_command("app close");
+  if (!wait_for_end(desktop, 5000)) {
+    std::printf("test_timeline: vim run not closed\n");
+    return 1;
+  }
+
   // Timeline model: intervals, tracks, viewport.
   const auto intervals = desktop.timeline_intervals();
-  if (intervals.size() != 2) {
-    std::printf("test_timeline: expected 2 intervals, got %zu\n",
+  if (intervals.size() != 3) {
+    std::printf("test_timeline: expected 3 intervals, got %zu\n",
                 intervals.size());
     return 1;
   }
@@ -140,19 +152,45 @@ int main() {
     std::printf("test_timeline: main track missing\n");
     return 1;
   }
-  bool has_app_track = false;
+  bool has_xterm_track = false;
+  bool has_vim_track = false;
   for (const auto& track : tracks) {
     if (track.type == "app" && track.track_id == "xterm") {
-      has_app_track = true;
+      has_xterm_track = true;
+    }
+    if (track.type == "app" && track.track_id == "vim") {
+      has_vim_track = true;
     }
   }
-  if (!has_app_track) {
+  if (!has_xterm_track || !has_vim_track) {
     std::printf("test_timeline: app track missing\n");
     return 1;
   }
   const auto viewport = desktop.timeline_viewport();
   if (viewport.end_ms <= viewport.start_ms || viewport.zoom <= 0.0) {
     std::printf("test_timeline: bad viewport\n");
+    return 1;
+  }
+
+  // P8.5: current-time locator.
+  desktop.exec_command("timeline pan left 3600");
+  desktop.pump_until_close(50);
+  desktop.exec_command("timeline now");
+  desktop.pump_until_close(50);
+  const auto now_viewport = desktop.timeline_viewport();
+  const int64_t wall_now =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  const int64_t center_ms =
+      now_viewport.start_ms + (now_viewport.end_ms - now_viewport.start_ms) / 2;
+  std::printf("timeline now: start=%lld end=%lld center=%lld now=%lld\n",
+              static_cast<long long>(now_viewport.start_ms),
+              static_cast<long long>(now_viewport.end_ms),
+              static_cast<long long>(center_ms),
+              static_cast<long long>(wall_now));
+  if (std::llabs(center_ms - wall_now) > 5000) {
+    std::printf("test_timeline: timeline now did not locate current time\n");
     return 1;
   }
 

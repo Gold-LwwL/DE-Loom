@@ -19,6 +19,7 @@
 #include "loom/interaction/command_parser.h"
 #include "loom/interaction/operation.h"
 #include "loom/interaction/shortcuts.h"
+#include "loom/manual/manual.h"
 #include "loom/schedule/scheduler.h"
 #include "loom/schedule/worker.h"
 
@@ -1648,6 +1649,17 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
       op.idempotency_key = op.operation_id;
       op.params["factor"] = "1.25";
       operations_->execute(op);
+    } else if (key == 'n' || key == 'N') {
+      if (operations_ == nullptr) {
+        return;
+      }
+      loom::interaction::Operation op;
+      op.type = "timeline";
+      op.origin = loom::interaction::OperationOrigin::Mouse;
+      op.operation_id = "timeline-now-" + std::to_string(++event_counter_);
+      op.idempotency_key = op.operation_id;
+      op.targets.push_back("now");
+      operations_->execute(op);
     }
   }
 }
@@ -1742,12 +1754,13 @@ const std::vector<CommandSpec>& command_specs() {
         {"task", "compare task <ID>", "按任务对比"}},
        {{"类型", "enum", "object|task"}, {"ID", "string", "对象或任务标识"}},
        "history"},
-      {"timeline", "时间轴回放/缩放/平移/选择", "timeline replay|zoom|pan|select ...",
+      {"timeline", "时间轴回放/缩放/平移/选择", "timeline replay|zoom|pan|select|now ...",
        {{"replay", "timeline replay [on|off]", "回放开关"},
         {"zoom", "timeline zoom in|out", "缩放"},
         {"pan", "timeline pan left|right [秒]", "平移"},
-        {"select", "timeline select <activity_id>", "选择活动区间"}},
-       {{"动作", "enum", "replay|zoom|pan|select"}}, "timeline"},
+        {"select", "timeline select <activity_id>", "选择活动区间"},
+        {"now", "timeline now", "定位到当前时间"}},
+       {{"动作", "enum", "replay|zoom|pan|select|now"}}, "timeline"},
       {"move", "通过命令移动对象空间位置", "move <对象ID> <x> <y> <z>",
        {}, {{"对象ID", "object", "对象标识"},
             {"x", "string", "X 坐标"}, {"y", "string", "Y 坐标"},
@@ -1806,6 +1819,12 @@ const std::vector<CommandSpec>& command_specs() {
        {{"left", "dock left", "左侧"}, {"center", "dock center", "中间"},
         {"right", "dock right", "右侧"}},
        {{"位置", "enum", "left|center|right"}}, "dock"},
+      {"manual", "打开 Markdown 手册（中央区域阅读，支持 HTML 生成）",
+       "manual [章节|build|close]",
+       {{"index", "manual", "章节列表"},
+        {"build", "manual build [输出目录]", "生成 HTML 手册"},
+        {"close", "manual close", "关闭手册"}},
+       {{"章节", "string", "章节编号、ID 或标题片段"}}, "manual"},
       {"font", "设置界面字体大小", "font <8-40>",
        {}, {{"大小", "int", "8-40"}}, "none"},
       {"color", "设置颜色（bg/grid/node/warn/alert），color reset 恢复",
@@ -2314,8 +2333,15 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
   timeline_command_handler.action = [this, say](
                                         const loom::interaction::Operation& op) {
     if (!timeline_.initialized) {
-      return loom::interaction::OperationResult::accepted(op,
-                                                          "时间轴尚未初始化");
+      // Command-driven use (tests, headless control) must still be able to
+      // pan/zoom/locate the timeline before the first surface refresh.
+      const int64_t now_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
+      timeline_.initialized = true;
+      timeline_.center_ms = now_ms;
+      timeline_.replay_cursor_ms = static_cast<double>(now_ms);
     }
     const std::string action =
         op.targets.size() > 0 ? lowered(op.targets[0]) : std::string();
@@ -2379,8 +2405,20 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
       say(value.empty() ? "已取消选择" : "已选择活动区间: " + value);
       return loom::interaction::OperationResult::accepted(op, "已选择活动区间");
     }
+    if (action == "now") {
+      const int64_t now_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
+      timeline_.replay = false;
+      timeline_.center_ms = now_ms;
+      timeline_.replay_cursor_ms = static_cast<double>(now_ms);
+      refresh_timeline_panel(true);
+      say("时间轴已定位到当前时间");
+      return loom::interaction::OperationResult::accepted(op, "已定位当前时间");
+    }
     return loom::interaction::OperationResult::denied(
-        "用法: timeline replay|zoom|pan|select ...");
+        "用法: timeline replay|zoom|pan|select|now ...");
   };
   operations_->register_operation(timeline_command_handler);
 
@@ -2406,6 +2444,11 @@ std::vector<std::string> LoomDesktop::command_names() const {
   return names;
 }
 
+std::vector<std::string> LoomDesktop::command_completions(
+    const std::string& buffer) const {
+  return completion_candidates_for(buffer);
+}
+
 std::string LoomDesktop::command_help_text(const std::string& topic) const {
   return help_text(topic);
 }
@@ -2424,9 +2467,11 @@ void LoomDesktop::exec_command(const std::string& line) {
   }
   auto parsed = loom::interaction::CommandParser().parse(line);
   if (!parsed.ok) {
-    parsed.ok = true;
-    parsed.operation.type = "desktop_command";
-    parsed.operation.targets.push_back(line);
+    header_message_ = "命令格式错误: " + parsed.error;
+    header_message_until_ = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(6);
+    update_header_hud();
+    return;
   }
   loom::interaction::Operation operation = parsed.operation;
   operation.origin = loom::interaction::OperationOrigin::Command;
@@ -2927,6 +2972,7 @@ void LoomDesktop::enter_command_mode() {
     return;
   }
   close_help();
+  close_manual();
   command_mode_ = true;
   command_buffer_.clear();
   if (spatial_panels_.size() > kCentralIndex &&
@@ -3018,6 +3064,150 @@ void LoomDesktop::close_help() {
   sync_layout_children();
   sync_embedded_applications();
   help_open_ = false;
+  hud_page_ = 0;
+  hud_page_count_ = 1;
+  XUngrabKeyboard(display_.display(), CurrentTime);
+  set_embedded_visible(true);
+  focus_embedded_application();
+  update_header_hud();
+  refresh_central_panel();
+}
+
+void LoomDesktop::show_feedback(const std::string& message) {
+  header_message_ = message;
+  header_message_until_ = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(6);
+  hud_page_ = 0;
+  hud_page_count_ = 1;
+  update_header_hud();
+  refresh_central_panel();
+}
+
+std::string LoomDesktop::resolve_manual_dir() const {
+  if (!manual_dir_.empty()) {
+    return manual_dir_;
+  }
+  const char* env = std::getenv("LOOM_MANUAL_DIR");
+  if (env != nullptr && env[0] != '\0') {
+    return expand_home(env);
+  }
+  std::vector<std::string> candidates;
+  char cwd[4096];
+  if (::getcwd(cwd, sizeof(cwd)) != nullptr) {
+    candidates.push_back(std::string(cwd) + "/manual");
+    candidates.push_back(std::string(cwd) + "/../manual");
+    candidates.push_back(std::string(cwd) + "/../../manual");
+  }
+  char exe[4096];
+  const ssize_t len = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (len > 0) {
+    exe[len] = '\0';
+    const std::string path(exe);
+    const std::size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) {
+      const std::string dir = path.substr(0, slash);
+      candidates.push_back(dir + "/../../manual");
+      candidates.push_back(dir + "/manual");
+    }
+  }
+  for (const std::string& candidate : candidates) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(candidate, ec)) {
+      return candidate;
+    }
+  }
+  return candidates.empty() ? std::string("manual") : candidates.front();
+}
+
+std::string LoomDesktop::manual_dir() const { return resolve_manual_dir(); }
+
+void LoomDesktop::open_manual(const std::string& chapter) {
+  close_help();
+  close_manual();
+  const std::string dir = resolve_manual_dir();
+  loom::manual::Book book;
+  std::string error;
+  if (!loom::manual::load_book(dir, book, error)) {
+    show_feedback("手册加载失败: " + error);
+    return;
+  }
+  const loom::manual::Chapter* found = nullptr;
+  if (!chapter.empty()) {
+    const std::string needle = lowered(trimmed(chapter));
+    const bool numeric =
+        !needle.empty() &&
+        std::all_of(needle.begin(), needle.end(),
+                    [](unsigned char c) { return std::isdigit(c) != 0; });
+    if (numeric) {
+      const int index = std::atoi(needle.c_str());
+      if (index >= 0 && index < static_cast<int>(book.chapters.size())) {
+        found = &book.chapters[static_cast<std::size_t>(index)];
+      }
+    }
+    if (found == nullptr) {
+      for (const loom::manual::Chapter& item : book.chapters) {
+        if (lowered(item.id) == needle || lowered(item.title) == needle) {
+          found = &item;
+          break;
+        }
+      }
+    }
+    if (found == nullptr) {
+      for (const loom::manual::Chapter& item : book.chapters) {
+        if (lowered(item.id).find(needle) != std::string::npos ||
+            lowered(item.title).find(needle) != std::string::npos) {
+          found = &item;
+          break;
+        }
+      }
+    }
+    if (found == nullptr) {
+      show_feedback("手册章节不存在: " + chapter);
+      return;
+    }
+  }
+  if (found == nullptr) {
+    manual_title_ = book.title;
+    std::string text;
+    for (std::size_t index = 0; index < book.chapters.size(); ++index) {
+      text += "  " + std::to_string(index) + ". " + book.chapters[index].title +
+              "  (" + book.chapters[index].id + ")\n";
+    }
+    text += "\n用法: manual <章节> · manual build [输出目录] · manual close";
+    manual_text_ = text;
+  } else {
+    manual_title_ = found->title;
+    manual_text_ = loom::manual::chapter_plain_text(*found);
+  }
+  manual_open_ = true;
+  hud_page_ = 0;
+  hud_page_count_ = 1;
+  // Hold the keyboard while the manual is open so PageUp/PageDown/Esc keep
+  // working even when an embedded application owns the input focus.
+  const int grab =
+      XGrabKeyboard(display_.display(), DefaultRootWindow(display_.display()),
+                    False, GrabModeAsync, GrabModeAsync, CurrentTime);
+  if (grab != GrabSuccess && logger_) {
+    logger_->warn("manual keyboard grab failed: " + std::to_string(grab));
+  }
+  set_embedded_visible(false);
+  update_header_hud();
+  refresh_central_panel();
+  record_event("desktop.manual",
+               found == nullptr ? "open index" : "open " + found->id);
+  if (logger_) {
+    logger_->info("manual opened: " +
+                  (found == nullptr ? std::string("index") : found->id));
+  }
+}
+
+void LoomDesktop::close_manual() {
+  if (!manual_open_) {
+    return;
+  }
+  manual_open_ = false;
+  manual_title_.clear();
+  manual_text_.clear();
   hud_page_ = 0;
   hud_page_count_ = 1;
   XUngrabKeyboard(display_.display(), CurrentTime);
@@ -3148,7 +3338,7 @@ std::vector<std::string> LoomDesktop::completion_candidates_for(
   }
   if (completer == "timeline") {
     if (words.size() == 1) {
-      return matches({"replay", "zoom", "pan"});
+      return matches({"replay", "zoom", "pan", "select", "now"});
     }
     if (words.size() == 2) {
       if (words[1] == "replay") {
@@ -3192,6 +3382,17 @@ std::vector<std::string> LoomDesktop::completion_candidates_for(
       return matches({"bg", "grid", "node", "warn", "alert", "reset"});
     }
     return {};
+  }
+  if (completer == "manual") {
+    std::vector<std::string> names = {"build", "close"};
+    loom::manual::Book book;
+    std::string error;
+    if (loom::manual::load_book(resolve_manual_dir(), book, error)) {
+      for (const loom::manual::Chapter& chapter : book.chapters) {
+        names.push_back(chapter.id);
+      }
+    }
+    return matches(names);
   }
   if (completer == "path") {
     // File-system completion for the current token.
@@ -3280,6 +3481,7 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     logger_->info("command: " + line);
   }
   close_help();
+  close_manual();
   std::istringstream input(line);
   std::string command_token;
   input >> command_token;
@@ -3298,13 +3500,7 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
   }
   command = lowered(command);
   auto feedback = [this](const std::string& message) {
-    header_message_ = message;
-    header_message_until_ = std::chrono::steady_clock::now() +
-                            std::chrono::seconds(6);
-    hud_page_ = 0;
-    hud_page_count_ = 1;
-    update_header_hud();
-    refresh_central_panel();
+    show_feedback(message);
   };
   if (command.empty()) {
     return;
@@ -4467,6 +4663,37 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     refresh_central_panel();
     record_event("desktop.dock", "dock=" + where);
     feedback("嵌入窗口已停靠: " + where);
+  } else if (command == "manual") {
+    std::string rest;
+    std::getline(input, rest);
+    rest = trimmed(rest);
+    std::istringstream tokens(rest);
+    std::string action;
+    tokens >> action;
+    action = lowered(action);
+    if (action == "close" || action == "exit") {
+      close_manual();
+      feedback("手册已关闭");
+      return;
+    }
+    if (action == "build") {
+      std::string out_dir;
+      tokens >> out_dir;
+      if (out_dir.empty()) {
+        out_dir = "build/manual-html";
+      }
+      const std::string dir = resolve_manual_dir();
+      std::string error;
+      if (!loom::manual::build_html(dir, out_dir, error)) {
+        feedback("手册生成失败: " + error);
+        return;
+      }
+      feedback("HTML 手册已生成: " + resolved_path(out_dir));
+      record_event("desktop.manual", "build " + out_dir);
+      return;
+    }
+    open_manual(rest);
+    return;
   } else if (command == "font") {
     std::string value;
     input >> value;
@@ -4810,7 +5037,15 @@ void LoomDesktop::update_central_command_hud() {
   }
 
   std::vector<std::string> lines;
-  if (help_open_) {
+  if (manual_open_) {
+    lines.push_back("手册 · " + manual_title_);
+    lines.push_back("");
+    std::istringstream stream(manual_text_);
+    std::string line;
+    while (std::getline(stream, line)) {
+      lines.push_back(line);
+    }
+  } else if (help_open_) {
     std::istringstream stream(help_text(help_topic_));
     std::string line;
     while (std::getline(stream, line)) {
@@ -4918,7 +5153,7 @@ void LoomDesktop::refresh_central_panel() {
   }
   // Command mode / help / feedback: the detailed output is shown in the
   // central area instead of the 3D scene.
-  if (command_mode_ || help_open_ ||
+  if (command_mode_ || help_open_ || manual_open_ ||
       (std::chrono::steady_clock::now() < header_message_until_ &&
        !header_message_.empty())) {
     update_central_command_hud();
@@ -4975,7 +5210,9 @@ void LoomDesktop::update_header_hud() {
     return;
   }
   std::string text;
-  if (help_open_) {
+  if (manual_open_) {
+    text = "手册 · " + manual_title_ + " · Esc 关闭";
+  } else if (help_open_) {
     // The detailed help is rendered in the central area; the header keeps a
     // short breadcrumb so the user knows which topic is open.
     text = "帮助 · " + (help_topic_.empty() ? std::string("总览") : help_topic_);
@@ -5122,6 +5359,22 @@ void LoomDesktop::handle_desktop_key(XEvent& event) {
     }
     update_command_hud();
     return;
+  }
+  if (manual_open_) {
+    const KeySym manual_keysym =
+        XLookupKeysym(const_cast<XKeyEvent*>(&event.xkey), 0);
+    if (manual_keysym == XK_Page_Up || manual_keysym == XK_KP_Page_Up) {
+      change_hud_page(-1);
+      return;
+    }
+    if (manual_keysym == XK_Page_Down || manual_keysym == XK_KP_Page_Down) {
+      change_hud_page(1);
+      return;
+    }
+    if (manual_keysym == XK_Escape) {
+      close_manual();
+      return;
+    }
   }
   if (help_open_) {
     const KeySym help_keysym =
@@ -6181,7 +6434,7 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
     apply_pending_display_change();
     // Border animation follows focus every frame, even when no application is
     // embedded (otherwise the phase would stay frozen at its last state).
-    if (!command_mode_ && !help_open_ &&
+    if (!command_mode_ && !help_open_ && !manual_open_ &&
         spatial_panels_.size() > kCentralIndex &&
         spatial_panels_[kCentralIndex].enabled &&
         spatial_panels_[kCentralIndex].renderer != nullptr) {
@@ -6192,7 +6445,8 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
     // viewport is active. Embedded clients (xterm/vim/emacs) may lose focus
     // when they map new sub-windows or when the pointer-driven focus reverts
     // to the root; restore it at a low rate so typing always reaches the app.
-    if (!command_mode_ && !help_open_ && !embedded_targets_.empty()) {
+    if (!command_mode_ && !help_open_ && !manual_open_ &&
+        !embedded_targets_.empty()) {
       const auto focus_now = std::chrono::steady_clock::now();
       if (last_focus_check.time_since_epoch().count() == 0 ||
           std::chrono::duration_cast<std::chrono::milliseconds>(

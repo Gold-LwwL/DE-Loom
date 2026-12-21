@@ -16,19 +16,10 @@ std::vector<loom::platform::EventEnvelope> Timeline::live(int max_events) {
 
 std::vector<loom::platform::EventEnvelope> Timeline::history(int64_t from_ms,
                                                               int64_t to_ms) const {
-  std::vector<loom::platform::EventEnvelope> all;
-  store_.load_events(1000, all);
+  // P8.3: query the requested time range directly. A fixed recent-count
+  // limit would silently drop old history once the event table grows.
   std::vector<loom::platform::EventEnvelope> window;
-  for (auto& event : all) {
-    if (event.occurred_at_ms >= from_ms && event.occurred_at_ms <= to_ms) {
-      window.push_back(event);
-    }
-  }
-  std::sort(window.begin(), window.end(),
-            [](const loom::platform::EventEnvelope& a,
-               const loom::platform::EventEnvelope& b) {
-              return a.occurred_at_ms < b.occurred_at_ms;
-            });
+  store_.load_events_range(from_ms, to_ms, window);
   return window;
 }
 

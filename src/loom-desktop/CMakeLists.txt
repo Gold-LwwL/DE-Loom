@@ -26,6 +26,7 @@ target_link_libraries(loom-desktop-core PUBLIC
   loom-object
   loom-task
   loom-interaction
+  loom-manual
   loom-brain-core
   loom-schedule
   loom-runtime

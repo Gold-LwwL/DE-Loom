@@ -16,8 +16,8 @@
 | 事件持久化 | DONE | 复用 EventStore | 事件写入 SQLite | 无 |
 | 主时间线 | PARTIAL（4 固定泳道） | lane 0 主时间线，3px 粗线 | 截图粗主线 | 无 |
 | 软件活动轨道 | PARTIAL（全部挤在应用泳道） | 每应用独立细轨道，真实 start/end 区间 | vim/ed 两条轨道 | 最多 8 条 |
-| 3D 桌面交互 | DONE | 保持现有 3D/拾取/拖拽 | 截图 3D 节点可见 | 无 |
-| 多显示器 | DONE | `resize_main_for_display_change()` + `simulate_display_change()` 测试钩子 | 合成输出触发主窗口重排 | 真实多屏需硬件环境 |
+| 3D 桌面交互 | DONE | 保持现有 3D/拾取/拖拽 | 真实 X11 鼠标注入验证旋转/缩放/平移/选择/拖动/关系 | 无 |
+| 多显示器 | PARTIAL | `resize_main_for_display_change()` + `simulate_display_change()` 测试钩子 | 合成输出触发主窗口重排 | 真实多屏需硬件环境 |
 
 ## 修改文件清单
 
@@ -53,10 +53,11 @@
 ## 构建与测试
 
 - 构建：`cd build && make loom-desktop -j$(nproc)` → 成功
-- 测试：`DISPLAY=:99 ctest` → 25/25 通过
+- 测试：`DISPLAY=:99 ctest` → 29/29 通过
 - 桌面启动：`DISPLAY=:99 LOOM_LOG_DIR=/tmp/loom-task2 ./build/tools/loom-desktop --close-after-ms 1800000`
 - 截图：`/tmp/loom-task2/shot_*.png`
 
 ## 未完成事项
 
 - 真实多显示器硬件环境下的端到端验证（当前用合成输出钩子验证重排路径）。
+- Firefox/Chromium 未安装，Firefox 专属时间轴演示未验证。

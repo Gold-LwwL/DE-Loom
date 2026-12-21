@@ -36,4 +36,4 @@ Task `task-1` reached `completed`. The event chain contains:
 
 ## Automated Tests
 
-`ctest` result: 22/22 passed.
+`ctest` result: 29/29 passed.

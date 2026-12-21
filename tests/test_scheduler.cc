@@ -209,6 +209,21 @@ int test_timeline_and_gpu() {
   bool ok = live.size() == 5 && history.size() == 4 &&
             history.front().occurred_at_ms < history.back().occurred_at_ms;
 
+  // P8.3/P8.7-F: history must use a time-range query, not a fixed recent
+  // count. More than 1000 events must still expose the oldest range.
+  for (int i = 0; i < 1200; ++i) {
+    loom::platform::EventEnvelope e;
+    e.event_id = "long-" + std::to_string(i);
+    e.event_type = "long.history";
+    e.occurred_at_ms = 100000 + i;
+    e.source_id = "loom-test";
+    fx.events.add_event(e);
+  }
+  const auto old_history = timeline.history(100000, 100100);
+  ok = ok && old_history.size() == 101 &&
+       old_history.front().event_id == "long-0" &&
+       old_history.back().event_id == "long-100";
+
   loom::schedule::GpuResourceManager gpu;
   gpu.probe();
   const auto cap = gpu.capability();
