@@ -33,10 +33,13 @@ selecting an interval shows the real activity detail.
 - Interval hit-testing, `timeline_select_interval` operation, white
   selection border and detail HUD.
 - `timeline select <activity_id>` command.
+- Finished app intervals are cached and binary-searched by the visible
+  time range, so long histories are not rescanned on each refresh.
+- Timeline surface and data model split into `desktop_timeline.cc`.
 
 ## Verification
 
-- `DISPLAY=:99 ctest`: 27/27 passed.
+- `DISPLAY=:99 ctest`: 28/28 passed.
 - Real X11 session on `:99` with `loom-desktop`:
   - xterm and vim each render an independent track.
   - Clicking an interval shows PID, window id, start, end, duration,
@@ -44,11 +47,10 @@ selecting an interval shows the real activity detail.
   - Closing both applications closes both intervals.
   - Restarting the desktop restores both intervals as `Exited`.
   - `app ?`, `timeline ?`, Tab completion and no-match handling work.
+  - `test_recovery` covers normal close, SIGKILL and repeated launches
+    across a desktop restart.
 
 ## Known Limits
 
-- Activity cache is not implemented; each refresh re-projects the visible
-  range. The query is bounded and indexed, so this stays cheap.
-- Automated restart recovery is covered by the manual X11 check rather than
-  a dedicated test binary.
-- `desktop.cc` was not split; the task forbids breaking existing commands.
+- `desktop.cc` still contains the command and embedding code; only the
+  timeline surface and data model were split out.

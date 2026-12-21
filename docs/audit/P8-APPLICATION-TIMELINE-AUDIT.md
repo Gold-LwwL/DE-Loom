@@ -23,7 +23,7 @@ Date: 2026-12-21
 | P8.5 Timeline interaction | DONE |
 | P8.6 Interaction completion | DONE |
 | P8.7 End-to-end tests A-G | DONE |
-| P8.8 Performance and resources | PARTIAL |
+| P8.8 Performance and resources | DONE |
 | P8.9 Delivery documentation | DONE |
 
 ## Source Verification
@@ -94,19 +94,20 @@ Verified in a real X11 session:
 | B: repeated launch produces independent intervals | PASS |
 | C: xterm + vim on separate tracks | PASS |
 | D: SIGKILL marks the run Crashed | PASS (`test_crash`) |
-| E: desktop restart restores closed intervals | PASS |
+| E: desktop restart restores closed intervals | PASS (`test_recovery`) |
 | F: >1000 events, old range still readable | PASS (`test_event_store`) |
 | G: multi-window process keeps distinct intervals | PASS (`test_multiwin`) |
 
-### P8.8 Performance and Resources — PARTIAL
+### P8.8 Performance and Resources — DONE
 
 - Timeline refresh queries only the visible time range
   (`window_ms * 2`) through an indexed query.
 - Startup recovery loads `app.lifecycle` once, outside the render loop.
 - Long history is read by range, not by fixed count.
-- Not implemented: an activity cache that avoids re-projecting finished
-  intervals on every refresh. The query is bounded and indexed, so the
-  cost stays low, but the cache is still missing.
+- Finished app intervals are cached (`finished_intervals`, rebuilt only
+  when `app_runs_` changes) and binary-searched by the visible time range,
+  so long histories do not rescan every interval on each refresh.
+- Open runs are projected fresh each refresh (there are only a few).
 
 ## Modified Files
 
@@ -118,6 +119,9 @@ Verified in a real X11 session:
 - `tests/test_event_store.cc`
 - `tests/test_timeline.cc` (new)
 - `tests/test_crash.cc` (new)
+- `tests/test_recovery.cc` (new)
+- `src/loom-desktop/src/desktop_timeline.cc` (new)
+- `src/loom-desktop/src/desktop_timeline_internal.h` (new)
 
 ## Test Commands
 
@@ -129,8 +133,8 @@ DISPLAY=:99 ctest --output-on-failure
 ## Test Output
 
 ```
-100% tests passed, 0 tests failed out of 27
-Total Test time (real) = 29.55 sec
+100% tests passed, 0 tests failed out of 28
+Total Test time (real) = 35.16 sec
 ```
 
 ## X11 Evidence
@@ -150,14 +154,10 @@ Screenshots under `/tmp/loom-p8b/`:
 
 ## Unfinished
 
-- Activity cache for finished intervals (P8.8).
-- Automated restart-recovery test binary; recovery is covered by the
-  manual X11 check.
-- `desktop.cc` remains a large translation unit. No risky split was done
-  because the task forbids breaking existing commands.
+- None for P8. `desktop.cc` is still large, but the timeline surface and
+  its data model now live in `desktop_timeline.cc`.
 
 ## Next Phase
 
-- Add the activity cache and refresh only changed intervals.
-- Add an automated restart-recovery test.
-- Split `desktop.cc` along command / timeline / embedding boundaries.
+- Split the remaining command / embedding code out of `desktop.cc`.
+- Add a dedicated multi-window crash test.
