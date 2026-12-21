@@ -5,9 +5,9 @@ Date: 2026-12-21
 ## Summary
 
 Application lifecycle, event persistence, timeline data model and timeline
-rendering are now connected end to end. Every launch is an independent
-activity; the timeline projects real start and end times onto per-application
-tracks; selecting an interval shows the real activity detail.
+rendering are connected end to end. Every launch is an independent activity;
+the timeline projects real start and end times onto per-application tracks;
+selecting an interval shows the real activity detail.
 
 ## Changes
 
@@ -51,3 +51,4 @@ tracks; selecting an interval shows the real activity detail.
   range. The query is bounded and indexed, so this stays cheap.
 - Automated restart recovery is covered by the manual X11 check rather than
   a dedicated test binary.
+- `desktop.cc` was not split; the task forbids breaking existing commands.

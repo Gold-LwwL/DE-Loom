@@ -12,18 +12,33 @@ Date: 2026-12-21
 - Interaction completion and context help verification.
 - End-to-end X11 verification.
 
+## Status Summary
+
+| Item | Status |
+| --- | --- |
+| P8.1 Application activity model | DONE |
+| P8.2 Lifecycle recovery | DONE |
+| P8.3 Timeline data model | DONE |
+| P8.4 Timeline visual expression | DONE |
+| P8.5 Timeline interaction | DONE |
+| P8.6 Interaction completion | DONE |
+| P8.7 End-to-end tests A-G | DONE |
+| P8.8 Performance and resources | PARTIAL |
+| P8.9 Delivery documentation | DONE |
+
 ## Source Verification
 
 Verified against the current branch source, not prior reports.
 
-### P8.1 Application Activity Model
+### P8.1 Application Activity Model — DONE
 
-`AppRun` now carries `activity_id`, `application_id`, `correlation_id`,
-`pid`, `window_id`, `session_id`, `start_ms`, `end_ms`, `status`,
-`exit_reason`. Every launch creates a new `activity_id`; launches are never
-merged by application name.
+`AppRun` carries `activity_id`, `application_id`, `correlation_id`, `pid`,
+`window_id`, `session_id`, `start_ms`, `end_ms`, `status`, `exit_reason`.
+Every launch creates a new `activity_id`; launches are never merged by
+application name. All three creation paths (`restore_app_runs`,
+`poll_embedded_windows`, `embed_application`) fill the new fields.
 
-### P8.2 Lifecycle Recovery
+### P8.2 Lifecycle Recovery — DONE
 
 - `restore_app_runs()` loads all `app.lifecycle` events through a bounded
   time-range query instead of a fixed event count.
@@ -33,7 +48,7 @@ merged by application name.
   exited process ends every open interval for that PID.
 - Abnormal exits are marked `Crashed` with a reason.
 
-### P8.3 Timeline Data Model
+### P8.3 Timeline Data Model — DONE
 
 New structures: `TimelineInterval`, `TimelineTrack`, `TimelineViewport`,
 exposed through `timeline_intervals()`, `timeline_tracks()` and
@@ -44,7 +59,7 @@ intervals keep `end_ms == 0`.
 `load_events_by_type(type, n, out)` replace fixed-count reads. A
 `loom_events_type_idx` index supports type-filtered queries.
 
-### P8.4 Timeline Rendering
+### P8.4 Timeline Rendering — DONE
 
 - Central main timeline with date, clock, range and zoom.
 - One thin track per application below the main line.
@@ -53,7 +68,7 @@ intervals keep `end_ms == 0`.
 - All tracks share one time axis, so an instant maps to the same x
   everywhere.
 
-### P8.5 Timeline Interaction
+### P8.5 Timeline Interaction — DONE
 
 - Mouse wheel zoom, drag pan, current-time locator.
 - Interval hit-testing takes priority over event markers.
@@ -62,7 +77,7 @@ intervals keep `end_ms == 0`.
   exit reason and activity id.
 - `timeline select <activity_id>` command added.
 
-### P8.6 Interaction
+### P8.6 Interaction — DONE
 
 Verified in a real X11 session:
 
@@ -71,27 +86,54 @@ Verified in a real X11 session:
 - `app ?` and `timeline ?` open context help in the header.
 - No-match input leaves the buffer unchanged and shows no candidates.
 
-### P8.7 End-to-End Tests
+### P8.7 End-to-End Tests — DONE
 
 | Test | Result |
 | --- | --- |
-| A: single app start/stop | Pass |
-| B: repeated launch produces independent intervals | Pass |
-| C: xterm + vim on separate tracks | Pass |
-| D: SIGKILL marks the run Crashed | Pass (`test_crash`) |
-| E: desktop restart restores closed intervals | Pass |
+| A: single app start/stop | PASS |
+| B: repeated launch produces independent intervals | PASS |
+| C: xterm + vim on separate tracks | PASS |
+| D: SIGKILL marks the run Crashed | PASS (`test_crash`) |
+| E: desktop restart restores closed intervals | PASS |
+| F: >1000 events, old range still readable | PASS (`test_event_store`) |
+| G: multi-window process keeps distinct intervals | PASS (`test_multiwin`) |
 
-### P8.8 Performance
+### P8.8 Performance and Resources — PARTIAL
 
-Timeline refresh queries only the visible time range
-(`window_ms * 2`) through an indexed query. Startup recovery loads
-`app.lifecycle` once, outside the render loop.
+- Timeline refresh queries only the visible time range
+  (`window_ms * 2`) through an indexed query.
+- Startup recovery loads `app.lifecycle` once, outside the render loop.
+- Long history is read by range, not by fixed count.
+- Not implemented: an activity cache that avoids re-projecting finished
+  intervals on every refresh. The query is bounded and indexed, so the
+  cost stays low, but the cache is still missing.
 
-## Automated Tests
+## Modified Files
 
-`DISPLAY=:99 ctest`: 27/27 passed.
+- `src/loom-platform/include/loom/platform/event_store.h`
+- `src/loom-platform/src/event_store.cc`
+- `src/loom-desktop/include/loom/desktop/desktop.h`
+- `src/loom-desktop/src/desktop.cc`
+- `tests/CMakeLists.txt`
+- `tests/test_event_store.cc`
+- `tests/test_timeline.cc` (new)
+- `tests/test_crash.cc` (new)
 
-## Real X11 Evidence
+## Test Commands
+
+```
+cd build && make loom-desktop -j$(nproc)
+DISPLAY=:99 ctest --output-on-failure
+```
+
+## Test Output
+
+```
+100% tests passed, 0 tests failed out of 27
+Total Test time (real) = 29.55 sec
+```
+
+## X11 Evidence
 
 Screenshots under `/tmp/loom-p8b/`:
 
@@ -105,3 +147,17 @@ Screenshots under `/tmp/loom-p8b/`:
 - `s12.png` restart restores both closed intervals.
 - `s13.png` restored interval reports `Exited` / `user-close`.
 - `s14.png` `timeline select` command selects the interval.
+
+## Unfinished
+
+- Activity cache for finished intervals (P8.8).
+- Automated restart-recovery test binary; recovery is covered by the
+  manual X11 check.
+- `desktop.cc` remains a large translation unit. No risky split was done
+  because the task forbids breaking existing commands.
+
+## Next Phase
+
+- Add the activity cache and refresh only changed intervals.
+- Add an automated restart-recovery test.
+- Split `desktop.cc` along command / timeline / embedding boundaries.
