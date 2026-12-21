@@ -1700,9 +1700,10 @@ const std::vector<CommandSpec>& command_specs() {
        {}, {{"对象ID", "object", "源对象"},
             {"对象ID", "object", "目标对象"},
             {"关系", "string", "可选：关系名"}}, "object"},
-      {"app", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭",
-       "app <名称|close>",
+      {"app", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭；args 配置启动参数",
+       "app <名称|close|args>",
        {{"close", "app close", "关闭当前嵌入应用"},
+        {"args", "app args <名称> [参数...]", "配置/查看应用启动参数"},
         {"xterm", "app xterm", "嵌入 xterm"},
         {"vim", "app vim", "嵌入 vim"},
         {"emacs", "app emacs", "嵌入 emacs"}},
@@ -1885,6 +1886,19 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     return loom::interaction::OperationResult::accepted(op, "command mode");
   };
   operations_->register_operation(command_mode_handler);
+
+  // F8 closes the embedded application. This is the generic force path for
+  // any embedded client (vim/emacs/xterm) that cannot be exited through its
+  // own UI.
+  loom::interaction::OperationHandler close_app_handler;
+  close_app_handler.operation_type = "close_app";
+  close_app_handler.action = [this](const loom::interaction::Operation& op) {
+    close_embedded_applications();
+    save_profile();
+    record_event("desktop.app", "close");
+    return loom::interaction::OperationResult::accepted(op, "app closed");
+  };
+  operations_->register_operation(close_app_handler);
 
   operations_->register_operation(select_object_handler);
 
@@ -2489,6 +2503,11 @@ void LoomDesktop::set_profile_path(const std::string& path) {
             override_colors_[role][channel] = color[channel];
           }
         }
+      } else if (key.rfind("app_args.", 0) == 0) {
+        const std::string app_name = lowered(key.substr(9));
+        if (!app_name.empty()) {
+          app_args_[app_name].push_back(value);
+        }
       } else if (key.rfind("box.", 0) == 0) {
         const std::string box_key = key.substr(4);
         const std::size_t dot = box_key.find_last_of('.');
@@ -2703,6 +2722,11 @@ void LoomDesktop::save_profile() {
       output << "box." << box.name << ".arg=" << arg << "\n";
     }
   }
+  for (const auto& entry : app_args_) {
+    for (const std::string& arg : entry.second) {
+      output << "app_args." << entry.first << "=" << arg << "\n";
+    }
+  }
   output.close();
 
   // Persist command history separately (commands may contain '#' or '=').
@@ -2820,6 +2844,9 @@ void LoomDesktop::enter_command_mode() {
   if (logger_) {
     logger_->info("command mode entered");
   }
+  // Hide the embedded application so the detailed command output rendered on
+  // the central panel is not covered by the client window.
+  set_embedded_visible(false);
   update_command_hud();
   refresh_central_panel();
 }
@@ -2836,6 +2863,7 @@ void LoomDesktop::leave_command_mode() {
   }
   // Returning from the command interface must hand the keyboard back to the
   // embedded application, otherwise typing would fall through to the root.
+  set_embedded_visible(true);
   focus_embedded_application();
   update_header_hud();
   refresh_central_panel();
@@ -2868,6 +2896,9 @@ void LoomDesktop::open_help(const std::string& topic) {
   if (grab != GrabSuccess && logger_) {
     logger_->warn("help keyboard grab failed: " + std::to_string(grab));
   }
+  // Hide the embedded application so the help text rendered on the central
+  // panel is not covered by the client window.
+  set_embedded_visible(false);
   update_header_hud();
   refresh_central_panel();
   if (logger_) {
@@ -2886,6 +2917,7 @@ void LoomDesktop::close_help() {
   sync_embedded_applications();
   help_open_ = false;
   XUngrabKeyboard(display_.display(), CurrentTime);
+  set_embedded_visible(true);
   focus_embedded_application();
   update_header_hud();
   refresh_central_panel();
@@ -3699,7 +3731,7 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     std::getline(input, label);
     label = trimmed(lowered(label));
     if (label.empty()) {
-      feedback("用法: app <名称> | app close");
+      feedback("用法: app <名称> | app close | app args <名称> [参数...]");
       return;
     }
     if (label == "close" || label == "none") {
@@ -3707,6 +3739,53 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       save_profile();
       record_event("desktop.app", "close");
       feedback("已关闭中央嵌入应用");
+      return;
+    }
+    // P8.9: `app args <name> [args...]` configures per-application launch
+    // arguments. With no args it shows the current value; `clear` restores
+    // the built-in defaults.
+    if (label.rfind("args ", 0) == 0) {
+      std::istringstream args_input(label.substr(5));
+      std::string app_name;
+      args_input >> app_name;
+      app_name = trimmed(lowered(app_name));
+      if (app_name.empty()) {
+        feedback("用法: app args <名称> [参数...] | app args <名称> clear");
+        return;
+      }
+      std::vector<std::string> args;
+      std::string token;
+      while (args_input >> token) {
+        args.push_back(token);
+      }
+      if (args.empty()) {
+        const auto it = app_args_.find(app_name);
+        if (it == app_args_.end()) {
+          feedback("app args " + app_name + " = (默认)");
+        } else {
+          std::string joined;
+          for (const std::string& arg : it->second) {
+            if (!joined.empty()) joined += " ";
+            joined += arg;
+          }
+          feedback("app args " + app_name + " = " + joined);
+        }
+        return;
+      }
+      if (args.size() == 1 && args.front() == "clear") {
+        app_args_.erase(app_name);
+        save_profile();
+        feedback("app args " + app_name + " 已恢复默认");
+        return;
+      }
+      app_args_[app_name] = args;
+      save_profile();
+      std::string joined;
+      for (const std::string& arg : args) {
+        if (!joined.empty()) joined += " ";
+        joined += arg;
+      }
+      feedback("app args " + app_name + " = " + joined);
       return;
     }
     embed_application(label);
@@ -4992,6 +5071,21 @@ void LoomDesktop::focus_embedded_application() {
   }
 }
 
+void LoomDesktop::set_embedded_visible(bool visible) {
+  Display* dpy = display_.display();
+  for (uint64_t target : embedded_targets_) {
+    if (target == None) {
+      continue;
+    }
+    if (visible) {
+      XMapWindow(dpy, target);
+    } else {
+      XUnmapWindow(dpy, target);
+    }
+  }
+  XSync(dpy, False);
+}
+
 namespace {
 
 struct AppLaunchSpec {
@@ -5021,6 +5115,24 @@ const AppLaunchSpec* find_app_launch(const std::string& label) {
     }
   }
   return nullptr;
+}
+
+// Built-in launch arguments. These are used when the user has not configured
+// per-application arguments (`app args <name> ...`). Keeping them in one place
+// makes the defaults discoverable and easy to override.
+std::vector<std::string> default_app_args(const std::string& label) {
+  if (label == "emacs") {
+    // X11 emacs: skip the splash and open maximized so the embedded frame
+    // fills the central viewport instead of its program-specified size.
+    return {"--no-splash", "--maximize"};
+  }
+  if (label == "vim") {
+    // Loom embeds vim as the primary editor: make `:q` leave directly
+    // (the operator asked for :q to exit), while F8/close remains the
+    // generic force path for any other application.
+    return {"-c", "cnoreabbrev q q!"};
+  }
+  return {};
 }
 
 }  // namespace
@@ -5060,12 +5172,14 @@ void LoomDesktop::embed_application(const std::string& label) {
           extra_args.push_back(spec->arg2);
         }
       }
-      if (label == "vim") {
-        // Loom embeds vim as the primary editor: make `:q` leave directly
-        // (the operator asked for :q to exit), while F8/close remains the
-        // generic force path for any other application.
-        extra_args.emplace_back("-c");
-        extra_args.emplace_back("cnoreabbrev q q!");
+      // P8.9: user-configured arguments override the built-in defaults.
+      const auto args_it = app_args_.find(label);
+      if (args_it != app_args_.end()) {
+        extra_args.insert(extra_args.end(), args_it->second.begin(),
+                          args_it->second.end());
+      } else {
+        const std::vector<std::string> defaults = default_app_args(label);
+        extra_args.insert(extra_args.end(), defaults.begin(), defaults.end());
       }
     }
     for (const auto& env : envs) {
@@ -5175,6 +5289,23 @@ void LoomDesktop::embed_application(const std::string& label) {
       logger_->warn("reparent " + label + " into central container failed");
     }
     return;
+  }
+
+  // Toolkit clients (GTK/emacs) may restore their program-specified size
+  // after being reparented. Force the embedded geometry by resizing again
+  // and pinning the size hints to the host rectangle so the app fills the
+  // central viewport instead of overflowing it.
+  {
+    XSizeHints size_hints = {};
+    size_hints.flags = PMinSize | PMaxSize;
+    size_hints.min_width = app_w;
+    size_hints.min_height = app_h;
+    size_hints.max_width = app_w;
+    size_hints.max_height = app_h;
+    XSetWMNormalHints(dpy, target, &size_hints);
+    XResizeWindow(dpy, target, static_cast<unsigned int>(app_w),
+                  static_cast<unsigned int>(app_h));
+    XSync(dpy, False);
   }
 
   // Ensure input focus is on the embedded client.
@@ -5511,6 +5642,27 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
         }
         if (!focus_on_embedded) {
           focus_embedded_application();
+        }
+        // Keep the embedded application sized to the central viewport.
+        // Toolkit clients (emacs) can restore their program-specified size
+        // after being reparented; re-assert the host rectangle so the app
+        // fills the viewport instead of leaving a gap.
+        {
+          int app_x = 0;
+          int app_y = 0;
+          int app_w = 0;
+          int app_h = 0;
+          application_rect(app_x, app_y, app_w, app_h);
+          for (uint64_t target : embedded_targets_) {
+            XWindowAttributes attrs{};
+            if (XGetWindowAttributes(dpy, target, &attrs) == 0) {
+              continue;
+            }
+            if (attrs.width != app_w || attrs.height != app_h) {
+              XResizeWindow(dpy, target, static_cast<unsigned int>(app_w),
+                            static_cast<unsigned int>(app_h));
+            }
+          }
         }
         // Window-level multi-instance: pick up extra top-level windows mapped
         // by a tracked PID so each window gets its own activity interval.

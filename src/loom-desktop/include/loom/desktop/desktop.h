@@ -21,6 +21,7 @@
 #include "loom/task/task.h"
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -156,6 +157,11 @@ class LoomDesktop {
   // the desktop main window when no app is embedded). Keeps keyboard input
   // flowing into vim/emacs while the central viewport is active.
   void focus_embedded_application();
+
+  // Shows or hides every embedded client window. Used while the command
+  // interface / help owns the central viewport so the rendered command output
+  // is not covered by the embedded application.
+  void set_embedded_visible(bool visible);
 
   // Named launch box: environment variables, command and arguments used to
   // start an application into the central viewport (`box <name> run`).
@@ -324,6 +330,10 @@ class LoomDesktop {
 
   // Diagnostics / tests: unified command registry and lifecycle intervals.
   std::vector<std::string> command_names() const;
+  // P8.9: per-application launch arguments (empty = built-in defaults).
+  const std::map<std::string, std::vector<std::string>>& app_args() const {
+    return app_args_;
+  }
   std::string command_help_text(const std::string& topic) const;
   const std::vector<AppRun>& app_runs() const { return app_runs_; }
   const std::vector<std::string>& command_history() const {
@@ -599,6 +609,9 @@ class LoomDesktop {
   bool override_active_[5] = {};
   uint64_t event_counter_ = 0;
   std::vector<LaunchBox> boxes_;
+  // Per-application launch arguments (P8.9: user-configurable defaults).
+  // An empty vector means "use the built-in defaults".
+  std::map<std::string, std::vector<std::string>> app_args_;
   std::string profile_path_;
   std::thread scheduler_thread_;
   std::atomic<bool> scheduler_running_{false};
