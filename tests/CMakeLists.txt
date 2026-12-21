@@ -46,6 +46,8 @@ add_executable(test_timeline test_timeline.cc)
 target_link_libraries(test_timeline PRIVATE loom-desktop-core)
 add_executable(test_crash test_crash.cc)
 target_link_libraries(test_crash PRIVATE loom-desktop-core)
+add_executable(test_recovery test_recovery.cc)
+target_link_libraries(test_recovery PRIVATE loom-desktop-core)
 
 target_link_libraries(test_graphics PRIVATE loom-graphics)
 
@@ -86,6 +88,7 @@ add_test(NAME persist COMMAND test_persist)
 add_test(NAME multiwin COMMAND test_multiwin)
 add_test(NAME timeline COMMAND test_timeline)
 add_test(NAME crash COMMAND test_crash)
+add_test(NAME recovery COMMAND test_recovery)
 
 # X11 integration wrappers (P0-F): run the X11 tooling only when a DISPLAY
 # is available and the tool exists; otherwise SKIP so the suite remains
