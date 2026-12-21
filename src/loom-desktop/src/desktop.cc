@@ -1700,10 +1700,12 @@ const std::vector<CommandSpec>& command_specs() {
        {}, {{"对象ID", "object", "源对象"},
             {"对象ID", "object", "目标对象"},
             {"关系", "string", "可选：关系名"}}, "object"},
-      {"app", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；close 关闭；args 配置启动参数",
-       "app <名称> [参数...] | app close | app args <名称> [参数...]",
+      {"app", "中央区嵌入应用（xterm/vim/emacs…），设置持久化；支持 app[<名称>] 括号属性",
+       "app[<名称>] [参数...] | app[<名称>] env [KEY=VALUE...] | app[<名称>] args [参数...] | app close",
        {{"close", "app close", "关闭当前嵌入应用"},
-        {"args", "app args <名称> [参数...]", "配置/查看应用启动参数"},
+        {"env", "app[emacs] env", "列出应用环境变量"},
+        {"env-set", "app[emacs] env KEY=VALUE", "设置应用环境变量"},
+        {"args", "app[vim] args -R", "配置/查看应用启动参数"},
         {"xterm", "app xterm", "嵌入 xterm"},
         {"vim", "app vim -v file.c", "嵌入 GUI vim 并传入参数"},
         {"emacs", "app emacs", "嵌入 emacs"}},
@@ -2509,6 +2511,14 @@ void LoomDesktop::set_profile_path(const std::string& path) {
         if (!app_name.empty()) {
           app_args_[app_name].push_back(value);
         }
+      } else if (key.rfind("app_env.", 0) == 0) {
+        const std::string app_name = lowered(key.substr(8));
+        const std::size_t equals = value.find('=');
+        if (!app_name.empty() && equals != std::string::npos) {
+          app_envs_[app_name].emplace_back(
+              trimmed(value.substr(0, equals)),
+              trimmed(value.substr(equals + 1)));
+        }
       } else if (key.rfind("box.", 0) == 0) {
         const std::string box_key = key.substr(4);
         const std::size_t dot = box_key.find_last_of('.');
@@ -2726,6 +2736,12 @@ void LoomDesktop::save_profile() {
   for (const auto& entry : app_args_) {
     for (const std::string& arg : entry.second) {
       output << "app_args." << entry.first << "=" << arg << "\n";
+    }
+  }
+  for (const auto& entry : app_envs_) {
+    for (const auto& env : entry.second) {
+      output << "app_env." << entry.first << "=" << env.first << "="
+             << env.second << "\n";
     }
   }
   output.close();
@@ -3176,8 +3192,21 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
   }
   close_help();
   std::istringstream input(line);
-  std::string command;
-  input >> command;
+  std::string command_token;
+  input >> command_token;
+  // Bracket attribute syntax: `app[<name>] ...` is dispatched as the `app`
+  // command with the bracket attribute carried separately.
+  std::string command = command_token;
+  std::string bracket_attr;
+  const std::size_t bracket_pos = command_token.find('[');
+  if (bracket_pos != std::string::npos) {
+    command = command_token.substr(0, bracket_pos);
+    const std::size_t close_pos = command_token.find(']', bracket_pos);
+    if (close_pos != std::string::npos) {
+      bracket_attr = command_token.substr(bracket_pos + 1,
+                                          close_pos - bracket_pos - 1);
+    }
+  }
   command = lowered(command);
   auto feedback = [this](const std::string& message) {
     header_message_ = message;
@@ -3731,20 +3760,35 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     std::string rest;
     std::getline(input, rest);
     rest = trimmed(rest);
-    if (rest.empty()) {
-      feedback("用法: app <名称> [参数...] | app close | app args <名称> [参数...]");
-      return;
+    // Re-attach the bracket attribute so `app[<name>] ...` is parsed below.
+    if (!bracket_attr.empty()) {
+      rest = "[" + bracket_attr + "]" + (rest.empty() ? "" : " " + rest);
     }
-    // Split the first token (app name) from the remaining one-shot args so
-    // `app vim -v file.c` launches vim with those arguments.
-    std::istringstream app_input(rest);
+    // Bracket syntax: app[<name>] <subcommand> [args...]
+    // Legacy syntax: app <name> [args...]
     std::string label;
-    app_input >> label;
-    label = lowered(label);
-    std::vector<std::string> rest_tokens;
-    std::string token;
-    while (app_input >> token) {
-      rest_tokens.push_back(token);
+    std::string after;
+    if (!rest.empty() && rest.front() == '[') {
+      const std::size_t close = rest.find(']');
+      if (close == std::string::npos) {
+        feedback("用法: app[<名称>] [参数...]");
+        return;
+      }
+      label = lowered(trimmed(rest.substr(1, close - 1)));
+      after = trimmed(rest.substr(close + 1));
+    } else {
+      std::istringstream tokens(rest);
+      tokens >> label;
+      label = lowered(label);
+      std::string token;
+      while (tokens >> token) {
+        if (!after.empty()) after += ' ';
+        after += token;
+      }
+    }
+    if (label.empty()) {
+      feedback("用法: app[<名称>] [参数...] | app close | app args <名称> [参数...]");
+      return;
     }
     if (label == "close" || label == "none") {
       close_embedded_applications();
@@ -3753,17 +3797,167 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       feedback("已关闭中央嵌入应用");
       return;
     }
-    // P8.9: `app args <name> [args...]` configures per-application launch
-    // arguments. With no args it shows the current value; `clear` restores
-    // the built-in defaults.
+    // Split the subcommand (first token) from its arguments.
+    std::string sub;
+    std::string sub_rest;
+    {
+      std::istringstream tokens(after);
+      tokens >> sub;
+      sub = lowered(sub);
+      std::string token;
+      while (tokens >> token) {
+        if (!sub_rest.empty()) sub_rest += ' ';
+        sub_rest += token;
+      }
+    }
+    // `app[<name>] env` lists the effective environment; `env KEY=VALUE`
+    // sets per-application environment variables.
+    if (sub == "env") {
+      if (sub_rest.empty()) {
+        std::string text = "环境变量 · " + label + "\n";
+        const auto app_it = app_envs_.find(label);
+        if (app_it != app_envs_.end() && !app_it->second.empty()) {
+          for (const auto& env : app_it->second) {
+            text += "  [应用] " + env.first + "=" + env.second + "\n";
+          }
+        } else {
+          text += "  [应用] (无)\n";
+        }
+        const LaunchBox* box = find_box(label);
+        if (box != nullptr && !box->envs.empty()) {
+          for (const auto& env : box->envs) {
+            text += "  [盒子] " + env.first + "=" + env.second + "\n";
+          }
+        }
+        static const char* kKeys[] = {"PATH", "HOME", "USER", "SHELL",
+                                      "DISPLAY", "LANG", "TERM", "PWD",
+                                      "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"};
+        for (const char* key : kKeys) {
+          const char* value = std::getenv(key);
+          if (value != nullptr) {
+            text += std::string("  [继承] ") + key + "=" + value + "\n";
+          }
+        }
+        if (!text.empty() && text.back() == '\n') text.pop_back();
+        feedback(text);
+        return;
+      }
+      std::istringstream pairs(sub_rest);
+      std::string pair;
+      int updated = 0;
+      while (pairs >> pair) {
+        const std::size_t equals = pair.find('=');
+        std::string key_env;
+        std::string value_env;
+        if (equals != std::string::npos) {
+          key_env = trimmed(pair.substr(0, equals));
+          value_env = trimmed(pair.substr(equals + 1));
+        } else {
+          std::string separate_value;
+          if (!(pairs >> separate_value)) continue;
+          key_env = pair;
+          value_env = separate_value;
+        }
+        if (key_env.empty()) continue;
+        bool replaced = false;
+        for (auto& env : app_envs_[label]) {
+          if (env.first == key_env) {
+            env.second = value_env;
+            replaced = true;
+            break;
+          }
+        }
+        if (!replaced) {
+          app_envs_[label].emplace_back(key_env, value_env);
+        }
+        ++updated;
+      }
+      if (updated == 0) {
+        feedback("用法: app[<名称>] env KEY=VALUE [KEY2=VALUE2]");
+        return;
+      }
+      save_profile();
+      feedback("环境变量已设置: " + label + " (" + std::to_string(updated) + ")");
+      return;
+    }
+    // `app[<name>] close` closes the embedded application.
+    if (sub == "close" || sub == "none") {
+      close_embedded_applications();
+      save_profile();
+      record_event("desktop.app", "close");
+      feedback("已关闭中央嵌入应用");
+      return;
+    }
+    // `app[<name>] show` prints the effective launch configuration.
+    if (sub == "show") {
+      std::string text = "应用 · " + label + "\n";
+      const auto args_it = app_args_.find(label);
+      if (args_it != app_args_.end()) {
+        std::string joined;
+        for (const std::string& arg : args_it->second) {
+          if (!joined.empty()) joined += " ";
+          joined += arg;
+        }
+        text += "  [参数] " + joined + "\n";
+      } else {
+        text += "  [参数] (默认)\n";
+      }
+      const auto env_it = app_envs_.find(label);
+      if (env_it != app_envs_.end() && !env_it->second.empty()) {
+        for (const auto& env : env_it->second) {
+          text += "  [环境] " + env.first + "=" + env.second + "\n";
+        }
+      } else {
+        text += "  [环境] (无)\n";
+      }
+      if (!text.empty() && text.back() == '\n') text.pop_back();
+      feedback(text);
+      return;
+    }
+    // `app[<name>] args [args...]` configures persistent launch arguments.
+    if (sub == "args") {
+      if (sub_rest.empty()) {
+        const auto it = app_args_.find(label);
+        if (it == app_args_.end()) {
+          feedback("app args " + label + " = (默认)");
+        } else {
+          std::string joined;
+          for (const std::string& arg : it->second) {
+            if (!joined.empty()) joined += " ";
+            joined += arg;
+          }
+          feedback("app args " + label + " = " + joined);
+        }
+        return;
+      }
+      if (sub_rest == "clear") {
+        app_args_.erase(label);
+        save_profile();
+        feedback("app args " + label + " 已恢复默认");
+        return;
+      }
+      std::vector<std::string> args;
+      std::istringstream tokens(sub_rest);
+      std::string token;
+      while (tokens >> token) args.push_back(token);
+      app_args_[label] = args;
+      save_profile();
+      feedback("app args " + label + " = " + sub_rest);
+      return;
+    }
+    // Legacy `app args <name> [args...]` form.
     if (label == "args") {
-      if (rest_tokens.empty()) {
+      std::istringstream tokens(after);
+      std::string app_name;
+      tokens >> app_name;
+      app_name = lowered(app_name);
+      if (app_name.empty()) {
         feedback("用法: app args <名称> [参数...] | app args <名称> clear");
         return;
       }
-      const std::string app_name = lowered(rest_tokens.front());
-      std::vector<std::string> args(rest_tokens.begin() + 1,
-                                    rest_tokens.end());
+      std::vector<std::string> args;
+      std::string token;
+      while (tokens >> token) args.push_back(token);
       if (args.empty()) {
         const auto it = app_args_.find(app_name);
         if (it == app_args_.end()) {
@@ -3794,16 +3988,16 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       feedback("app args " + app_name + " = " + joined);
       return;
     }
-    embed_application(label, rest_tokens);
+    // Default: launch the application with one-shot arguments.
+    std::vector<std::string> launch_args;
+    std::istringstream tokens(after);
+    std::string token;
+    while (tokens >> token) launch_args.push_back(token);
+    embed_application(label, launch_args);
     central_app_ = label;
     save_profile();
-    std::string joined_args;
-    for (const std::string& arg : rest_tokens) {
-      if (!joined_args.empty()) joined_args += " ";
-      joined_args += arg;
-    }
     feedback("已请求嵌入应用: " + label +
-             (joined_args.empty() ? std::string() : " " + joined_args));
+             (after.empty() ? std::string() : " " + after));
   } else if (command == "apps") {
     feedback("内置应用: xterm · vim · nano · htop · top · bash · emacs · gimp · firefox");
   } else if (command == "boxes") {
@@ -4406,7 +4600,11 @@ void LoomDesktop::update_central_command_hud() {
     lines.push_back("Tab 补全 · Enter 执行 · Esc 取消");
   } else if (std::chrono::steady_clock::now() < header_message_until_ &&
              !header_message_.empty()) {
-    lines.push_back(header_message_);
+    std::istringstream stream(header_message_);
+    std::string line;
+    while (std::getline(stream, line)) {
+      lines.push_back(line);
+    }
   } else {
     return;
   }
@@ -4498,7 +4696,9 @@ void LoomDesktop::update_header_hud() {
     text = "> " + command_buffer_ + "_";
   } else if (std::chrono::steady_clock::now() < header_message_until_ &&
              !header_message_.empty()) {
-    text = header_message_;
+    // Multi-line feedback (e.g. env listings) is rendered in the central
+    // area; the header keeps only the first line as a breadcrumb.
+    text = header_message_.substr(0, header_message_.find('\n'));
   } else {
     char line[128];
     std::snprintf(line, sizeof(line),
@@ -5198,6 +5398,13 @@ void LoomDesktop::embed_application(const std::string& label,
       extra_args = box->args;
       if (!box->command.empty()) {
         program = box->command;
+      }
+    }
+    // Per-application environment variables (app[<name>] env KEY=VALUE).
+    const auto app_env_it = app_envs_.find(label);
+    if (app_env_it != app_envs_.end()) {
+      for (const auto& env : app_env_it->second) {
+        envs.push_back(env);
       }
     }
     if (program == label) {

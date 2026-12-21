@@ -335,6 +335,11 @@ class LoomDesktop {
   const std::map<std::string, std::vector<std::string>>& app_args() const {
     return app_args_;
   }
+  // Per-application environment variables (KEY=VALUE pairs).
+  const std::map<std::string, std::vector<std::pair<std::string, std::string>>>&
+  app_envs() const {
+    return app_envs_;
+  }
   std::string command_help_text(const std::string& topic) const;
   const std::vector<AppRun>& app_runs() const { return app_runs_; }
   const std::vector<std::string>& command_history() const {
@@ -613,6 +618,9 @@ class LoomDesktop {
   // Per-application launch arguments (P8.9: user-configurable defaults).
   // An empty vector means "use the built-in defaults".
   std::map<std::string, std::vector<std::string>> app_args_;
+  // Per-application environment variables (KEY=VALUE pairs).
+  std::map<std::string, std::vector<std::pair<std::string, std::string>>>
+      app_envs_;
   std::string profile_path_;
   std::thread scheduler_thread_;
   std::atomic<bool> scheduler_running_{false};
