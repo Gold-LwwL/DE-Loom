@@ -3,6 +3,7 @@ find_package(Threads REQUIRED)
 
 add_library(loom-desktop-core STATIC
   src/desktop.cc
+  src/desktop_timeline.cc
   src/bootstrap.cc
   src/session_runtime.cc
   src/config.cc

@@ -533,6 +533,18 @@ class LoomDesktop {
     std::vector<SpanState> spans;
     std::string selected_interval_id;
     int lane_count = 1;
+    // P8.8: cached projection of finished app intervals. Rebuilt only when
+    // the run set changes; the renderer binary-searches the visible range so
+    // long histories do not rescan every interval on each refresh.
+    struct IntervalCacheEntry {
+      int64_t start_ms = 0;
+      int64_t end_ms = 0;
+      int lane = 0;
+      std::string label;
+      std::string activity_id;
+    };
+    std::vector<IntervalCacheEntry> finished_intervals;
+    std::vector<std::string> app_tracks;
   };
   TimelineViewState timeline_;
   loom::platform::EventStore* event_store_ = nullptr;
@@ -541,6 +553,9 @@ class LoomDesktop {
   // Lifecycle intervals (one per launch) and the current session id.
   std::vector<AppRun> app_runs_;
   std::string session_id_;
+  // Set whenever app_runs_ changes; cleared after the interval cache is
+  // rebuilt so finished intervals are not re-projected on every refresh.
+  bool runs_dirty_ = true;
 
 
   // Command-line completion / history state (single source: command specs).
