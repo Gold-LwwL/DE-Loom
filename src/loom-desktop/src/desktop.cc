@@ -746,6 +746,110 @@ bool LoomDesktop::make_label_texture(const std::string& label,
   return true;
 }
 
+bool LoomDesktop::make_text_block_texture(
+    const std::vector<std::string>& lines, std::vector<uint8_t>& rgba,
+    int& width, int& height) {
+  PangoFontDescription* font = pango_font_description_new();
+  if (font == nullptr) {
+    return false;
+  }
+  pango_font_description_set_family(font, "Noto Sans CJK SC");
+  pango_font_description_set_size(font, font_size_ * PANGO_SCALE);
+
+  const int padding = 8;
+  const int line_gap = 4;
+  // Keep the block inside the central panel: wrap long help lines instead of
+  // letting the HUD texture grow wider than the surface.
+  const int max_text_w = 560;
+
+  cairo_surface_t* measure =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+  cairo_t* measure_cr = cairo_create(measure);
+  PangoLayout* layout = pango_cairo_create_layout(measure_cr);
+  pango_layout_set_font_description(layout, font);
+  pango_layout_set_width(layout, max_text_w * PANGO_SCALE);
+  pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+
+  int max_w = 0;
+  std::vector<int> line_heights;
+  line_heights.reserve(lines.size());
+  for (const std::string& line : lines) {
+    pango_layout_set_text(layout, line.c_str(), -1);
+    int text_w = 0;
+    int text_h = 0;
+    pango_layout_get_pixel_size(layout, &text_w, &text_h);
+    max_w = std::max(max_w, text_w);
+    line_heights.push_back(text_h);
+  }
+  g_object_unref(layout);
+  cairo_destroy(measure_cr);
+  cairo_surface_destroy(measure);
+
+  int total_h = padding * 2;
+  for (std::size_t index = 0; index < line_heights.size(); ++index) {
+    total_h += line_heights[index];
+    if (index + 1 < line_heights.size()) {
+      total_h += line_gap;
+    }
+  }
+  width = std::max(1, max_w + padding * 2);
+  height = std::max(1, total_h);
+
+  cairo_surface_t* surface =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+  if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+    pango_font_description_free(font);
+    return false;
+  }
+  cairo_t* cr = cairo_create(surface);
+  cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+  cairo_paint(cr);
+  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+  cairo_set_source_rgb(cr, 0.94, 0.96, 1.0);
+  layout = pango_cairo_create_layout(cr);
+  pango_layout_set_font_description(layout, font);
+  pango_layout_set_width(layout, max_text_w * PANGO_SCALE);
+  pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+  int y = padding;
+  for (std::size_t index = 0; index < lines.size(); ++index) {
+    pango_layout_set_text(layout, lines[index].c_str(), -1);
+    cairo_move_to(cr, padding, static_cast<double>(y));
+    pango_cairo_show_layout(cr, layout);
+    y += line_heights[index] + line_gap;
+  }
+  cairo_surface_flush(surface);
+
+  const uint8_t* pixels = cairo_image_surface_get_data(surface);
+  const int stride = cairo_image_surface_get_stride(surface);
+  rgba.assign(static_cast<size_t>(width) * height * 4, 0);
+  for (int row = 0; row < height; ++row) {
+    const uint8_t* source = pixels + row * stride;
+    for (int col = 0; col < width; ++col) {
+      const uint8_t blue = source[col * 4 + 0];
+      const uint8_t green = source[col * 4 + 1];
+      const uint8_t red = source[col * 4 + 2];
+      const uint8_t alpha = source[col * 4 + 3];
+      uint8_t* out = &rgba[(static_cast<size_t>(row) * width + col) * 4];
+      if (alpha == 0) {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+      } else {
+        out[0] = static_cast<uint8_t>(red * 255 / alpha);
+        out[1] = static_cast<uint8_t>(green * 255 / alpha);
+        out[2] = static_cast<uint8_t>(blue * 255 / alpha);
+        out[3] = alpha;
+      }
+    }
+  }
+  g_object_unref(layout);
+  cairo_destroy(cr);
+  cairo_surface_destroy(surface);
+  pango_font_description_free(font);
+  return true;
+}
+
 void LoomDesktop::build_panel_scene(int index, graphics3d::Scene& scene,
                                     graphics3d::Camera& camera) {
   switch (index) {
@@ -1736,6 +1840,7 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
     header_message_until_ = std::chrono::steady_clock::now() +
                             std::chrono::seconds(6);
     update_header_hud();
+    refresh_central_panel();
   };
 
   auto register_command = [this](const char* type) {
@@ -2716,6 +2821,7 @@ void LoomDesktop::enter_command_mode() {
     logger_->info("command mode entered");
   }
   update_command_hud();
+  refresh_central_panel();
 }
 
 void LoomDesktop::leave_command_mode() {
@@ -2732,10 +2838,12 @@ void LoomDesktop::leave_command_mode() {
   // embedded application, otherwise typing would fall through to the root.
   focus_embedded_application();
   update_header_hud();
+  refresh_central_panel();
 }
 
 void LoomDesktop::update_command_hud() {
   update_header_hud();
+  refresh_central_panel();
 }
 
 namespace {
@@ -2761,6 +2869,7 @@ void LoomDesktop::open_help(const std::string& topic) {
     logger_->warn("help keyboard grab failed: " + std::to_string(grab));
   }
   update_header_hud();
+  refresh_central_panel();
   if (logger_) {
     logger_->info("help opened" + (topic.empty() ? std::string()
                                                  : " for " + topic));
@@ -2779,6 +2888,7 @@ void LoomDesktop::close_help() {
   XUngrabKeyboard(display_.display(), CurrentTime);
   focus_embedded_application();
   update_header_hud();
+  refresh_central_panel();
 }
 
 namespace {
@@ -3041,6 +3151,7 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     header_message_until_ = std::chrono::steady_clock::now() +
                             std::chrono::seconds(6);
     update_header_hud();
+    refresh_central_panel();
   };
   if (command.empty()) {
     return;
@@ -4168,12 +4279,71 @@ void LoomDesktop::refresh_context_panel() {
   }
 }
 
+void LoomDesktop::update_central_command_hud() {
+  if (spatial_panels_.size() <= kCentralIndex) {
+    return;
+  }
+  SpatialPanelState& panel = spatial_panels_[kCentralIndex];
+  if (!panel.enabled || panel.renderer == nullptr) {
+    return;
+  }
+
+  std::vector<std::string> lines;
+  if (help_open_) {
+    std::istringstream stream(help_text(help_topic_));
+    std::string line;
+    while (std::getline(stream, line)) {
+      lines.push_back(line);
+    }
+  } else if (command_mode_) {
+    lines.push_back("> " + command_buffer_ + "_");
+    if (!completion_candidates_.empty()) {
+      std::string candidates;
+      for (std::size_t index = 0; index < completion_candidates_.size();
+           ++index) {
+        if (index != 0) {
+          candidates += "  ";
+        }
+        if (index == completion_index_) {
+          candidates += "»" + completion_candidates_[index] + "«";
+        } else {
+          candidates += completion_candidates_[index];
+        }
+      }
+      lines.push_back("补全: " + candidates);
+    }
+    lines.push_back("Tab 补全 · Enter 执行 · Esc 取消");
+  } else if (std::chrono::steady_clock::now() < header_message_until_ &&
+             !header_message_.empty()) {
+    lines.push_back(header_message_);
+  } else {
+    return;
+  }
+
+  // The detailed command output replaces the 3D scene while it is active.
+  panel.scene.clear();
+  std::vector<uint8_t> rgba;
+  int width = 0;
+  int height = 0;
+  if (make_text_block_texture(lines, rgba, width, height)) {
+    panel.renderer->set_hud_texture(rgba.data(), width, height);
+  }
+}
+
 void LoomDesktop::refresh_central_panel() {
   if (spatial_panels_.size() <= kCentralIndex) {
     return;
   }
   SpatialPanelState& panel = spatial_panels_[kCentralIndex];
   if (!panel.enabled || panel.renderer == nullptr) {
+    return;
+  }
+  // Command mode / help / feedback: the detailed output is shown in the
+  // central area instead of the 3D scene.
+  if (command_mode_ || help_open_ ||
+      (std::chrono::steady_clock::now() < header_message_until_ &&
+       !header_message_.empty())) {
+    update_central_command_hud();
     return;
   }
   panel.scene.clear();
@@ -4228,24 +4398,13 @@ void LoomDesktop::update_header_hud() {
   }
   std::string text;
   if (help_open_) {
-    text = help_text(help_topic_);
+    // The detailed help is rendered in the central area; the header keeps a
+    // short breadcrumb so the user knows which topic is open.
+    text = "帮助 · " + (help_topic_.empty() ? std::string("总览") : help_topic_);
   } else if (command_mode_) {
+    // The detailed command output (completion, hints) is rendered in the
+    // central area; the header keeps the live prompt.
     text = "> " + command_buffer_ + "_";
-    if (!completion_candidates_.empty()) {
-      text += "   [";
-      for (std::size_t index = 0; index < completion_candidates_.size();
-           ++index) {
-        if (index != 0) {
-          text += " · ";
-        }
-        if (index == completion_index_) {
-          text += "»" + completion_candidates_[index] + "«";
-        } else {
-          text += completion_candidates_[index];
-        }
-      }
-      text += "]";
-    }
   } else if (std::chrono::steady_clock::now() < header_message_until_ &&
              !header_message_.empty()) {
     text = header_message_;

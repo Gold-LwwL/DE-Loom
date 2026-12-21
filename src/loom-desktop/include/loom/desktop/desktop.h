@@ -346,6 +346,10 @@ class LoomDesktop {
   int render_spatial_panels();
   bool make_label_texture(const std::string& label, std::vector<uint8_t>& rgba,
                           int& width, int& height);
+  // Multi-line variant used by the central command/help output area.
+  bool make_text_block_texture(const std::vector<std::string>& lines,
+                               std::vector<uint8_t>& rgba, int& width,
+                               int& height);
   void build_panel_scene(int index, graphics3d::Scene& scene,
                          graphics3d::Camera& camera);
   void update_panel_scene(int index, double time_seconds);
@@ -355,6 +359,7 @@ class LoomDesktop {
   void refresh_navigation_panel();
   void refresh_context_panel();
   void refresh_central_panel();
+  void update_central_command_hud();
   void update_header_hud();
   void update_timeline_hud();
   void leave_command_mode();
