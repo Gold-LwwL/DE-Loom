@@ -36,6 +36,19 @@ class EventStore : public SchemaStore {
   // Loads the most recent n events (for recovery / patrol); returns count.
   int load_events(int n, std::vector<EventEnvelope>& out) const;
 
+  // Loads events whose occurred_at_ms falls in [start_ms, end_ms] (inclusive),
+  // ordered ascending by time. An empty event_type matches every type; a
+  // non-empty value restricts the query to that type (uses the occurred_at
+  // and event_type indexes). Returns the number of rows loaded.
+  int load_events_range(int64_t start_ms, int64_t end_ms,
+                        std::vector<EventEnvelope>& out,
+                        const std::string& event_type = "") const;
+
+  // Loads the most recent n events of one type (newest first). Used for
+  // bounded recovery / patrol without scanning the whole table.
+  int load_events_by_type(const std::string& event_type, int n,
+                          std::vector<EventEnvelope>& out) const;
+
   // Loads events whose payload/correlation/causation contains the given id.
   int load_events_matching(const std::string& id,
                            std::vector<EventEnvelope>& out) const;

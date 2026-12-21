@@ -70,6 +70,10 @@ bool EventStore::open(const std::string& path) {
                "CREATE INDEX IF NOT EXISTS loom_events_occurred_idx "
                "ON loom_events(occurred_at_ms DESC);",
                nullptr, nullptr, nullptr);
+  sqlite3_exec(db_,
+               "CREATE INDEX IF NOT EXISTS loom_events_type_idx "
+               "ON loom_events(event_type, occurred_at_ms);",
+               nullptr, nullptr, nullptr);
   // ADR-004 version guard: register migration definitions and migrate up to
   // the current schema version on open (capability increment only).
   {
@@ -182,6 +186,103 @@ int EventStore::load_events(int n, std::vector<EventEnvelope>& out) const {
   }
   sqlite3_finalize(stmt);
   out = std::move(events);
+  return static_cast<int>(out.size());
+}
+
+int EventStore::load_events_range(int64_t start_ms, int64_t end_ms,
+                                  std::vector<EventEnvelope>& out,
+                                  const std::string& event_type) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  out.clear();
+  if (db_ == nullptr || end_ms < start_ms) {
+    return 0;
+  }
+  const bool filter_type = !event_type.empty();
+  const char* sql =
+      filter_type
+          ? "SELECT event_id, event_type, schema_version, occurred_at_ms, "
+            "payload, source_id, severity, observed_at_ms, correlation_id, "
+            "causation_id FROM loom_events WHERE occurred_at_ms >= ?1 AND "
+            "occurred_at_ms <= ?2 AND event_type = ?3 "
+            "ORDER BY occurred_at_ms ASC, rowid ASC;"
+          : "SELECT event_id, event_type, schema_version, occurred_at_ms, "
+            "payload, source_id, severity, observed_at_ms, correlation_id, "
+            "causation_id FROM loom_events WHERE occurred_at_ms >= ?1 AND "
+            "occurred_at_ms <= ?2 ORDER BY occurred_at_ms ASC, rowid ASC;";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    std::fprintf(stderr, "loom-platform: load_events_range prepare failed: %s\n",
+                 sqlite3_errmsg(db_));
+    return 0;
+  }
+  sqlite3_bind_int64(stmt, 1, start_ms);
+  sqlite3_bind_int64(stmt, 2, end_ms);
+  if (filter_type) {
+    sqlite3_bind_text(stmt, 3, event_type.c_str(), -1, SQLITE_TRANSIENT);
+  }
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    EventEnvelope event;
+    auto text = [stmt](int col) -> std::string {
+      const unsigned char* value = sqlite3_column_text(stmt, col);
+      return value == nullptr ? std::string()
+                              : std::string(reinterpret_cast<const char*>(value));
+    };
+    event.event_id = text(0);
+    event.event_type = text(1);
+    event.schema_version = sqlite3_column_int(stmt, 2);
+    event.occurred_at_ms = sqlite3_column_int64(stmt, 3);
+    event.payload = text(4);
+    event.source_id = text(5);
+    event.severity = severity_from_text(text(6).c_str());
+    event.observed_at_ms = sqlite3_column_int64(stmt, 7);
+    event.correlation_id = text(8);
+    event.causation_id = text(9);
+    out.push_back(std::move(event));
+  }
+  sqlite3_finalize(stmt);
+  return static_cast<int>(out.size());
+}
+
+int EventStore::load_events_by_type(const std::string& event_type, int n,
+                                    std::vector<EventEnvelope>& out) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  out.clear();
+  if (db_ == nullptr || n <= 0 || event_type.empty()) {
+    return 0;
+  }
+  const char* sql =
+      "SELECT event_id, event_type, schema_version, occurred_at_ms, payload, "
+      "source_id, severity, observed_at_ms, correlation_id, causation_id "
+      "FROM loom_events WHERE event_type = ?1 "
+      "ORDER BY occurred_at_ms DESC, rowid DESC LIMIT ?2;";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    std::fprintf(stderr, "loom-platform: load_events_by_type prepare failed: %s\n",
+                 sqlite3_errmsg(db_));
+    return 0;
+  }
+  sqlite3_bind_text(stmt, 1, event_type.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(stmt, 2, n);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    EventEnvelope event;
+    auto text = [stmt](int col) -> std::string {
+      const unsigned char* value = sqlite3_column_text(stmt, col);
+      return value == nullptr ? std::string()
+                              : std::string(reinterpret_cast<const char*>(value));
+    };
+    event.event_id = text(0);
+    event.event_type = text(1);
+    event.schema_version = sqlite3_column_int(stmt, 2);
+    event.occurred_at_ms = sqlite3_column_int64(stmt, 3);
+    event.payload = text(4);
+    event.source_id = text(5);
+    event.severity = severity_from_text(text(6).c_str());
+    event.observed_at_ms = sqlite3_column_int64(stmt, 7);
+    event.correlation_id = text(8);
+    event.causation_id = text(9);
+    out.push_back(std::move(event));
+  }
+  sqlite3_finalize(stmt);
   return static_cast<int>(out.size());
 }
 

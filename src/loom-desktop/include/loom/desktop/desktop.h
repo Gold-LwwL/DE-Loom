@@ -81,6 +81,7 @@ class LoomDesktop {
   // restarts.
   struct AppRun {
     std::string activity_id;
+    std::string application_id;
     std::string label;
     pid_t pid = 0;
     uint64_t window_id = 0;
@@ -89,6 +90,38 @@ class LoomDesktop {
     std::string status;  // Starting|Running|Exited|Crashed|Unknown
     std::string exit_reason;
     std::string session_id;
+    std::string correlation_id;
+  };
+
+  // P8.3: timeline data model. Intervals are projected from real persisted
+  // events (app lifecycle, tasks, configuration) and never guessed by the
+  // renderer. Tracks group intervals by source; the viewport is the current
+  // time window. All times are Unix epoch milliseconds.
+  struct TimelineInterval {
+    std::string interval_id;
+    std::string track_id;
+    std::string activity_id;
+    std::string object_id;
+    std::string label;
+    int64_t start_ms = 0;
+    int64_t end_ms = 0;  // 0 = open (still running)
+    std::string status;
+    std::string source_type;  // app|task|event|config
+  };
+
+  struct TimelineTrack {
+    std::string track_id;
+    std::string label;
+    std::string type;  // main|app|task
+    int order = 0;
+    bool visible = true;
+  };
+
+  struct TimelineViewport {
+    int64_t start_ms = 0;
+    int64_t end_ms = 0;
+    double zoom = 1.0;
+    int64_t offset_ms = 0;
   };
 
   explicit LoomDesktop(const DesktopConfig& config, Logging* logger = nullptr);
@@ -296,6 +329,10 @@ class LoomDesktop {
   const std::vector<std::string>& command_history() const {
     return command_history_;
   }
+  // P8.3: timeline data model accessors (built from real persisted data).
+  std::vector<TimelineInterval> timeline_intervals() const;
+  std::vector<TimelineTrack> timeline_tracks() const;
+  TimelineViewport timeline_viewport() const;
 
   // Test hook: apply a synthetic monitor scan through the same reconciliation
   // path used by the background monitor thread (multi-monitor / hotplug).
@@ -480,6 +517,21 @@ class LoomDesktop {
       int shape = 0;
     };
     std::vector<MarkState> marks;
+    // Interval spans (normalized x range + lane) rebuilt with the surface so
+    // pointer hits can be mapped back to real activity intervals.
+    struct SpanState {
+      double x0 = 0.0;
+      double x1 = 0.0;
+      int lane = 0;
+      int color = 0;
+      bool outline = false;
+      std::string label;
+      std::string interval_id;
+      std::string activity_id;
+      std::string source_type;
+    };
+    std::vector<SpanState> spans;
+    std::string selected_interval_id;
     int lane_count = 1;
   };
   TimelineViewState timeline_;

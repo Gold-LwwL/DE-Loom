@@ -234,9 +234,39 @@ constexpr int kContextIndex = 3;
 constexpr double kTimelineFitWidth = 6.0;
 constexpr int64_t kTimelineMinWindowMs = 5 * 1000;
 constexpr int64_t kTimelineMaxWindowMs = 24 * 60 * 60 * 1000;
+constexpr int64_t kTimelineDefaultWindowMs = 10 * 60 * 1000;
 constexpr int64_t kTimelineLiveCutoffMs = 60 * 1000;
 constexpr int kTimelineMaxEvents = 256;
 constexpr std::size_t kMaxPanelObjects = 24;
+
+// P8.2: a killed child stays a zombie until reaped, and kill(pid, 0) still
+// succeeds for it. Check the /proc state so an abruptly-exited process is
+// reported as dead (Crashed) instead of running.
+bool process_is_alive(pid_t pid) {
+  if (pid <= 0) {
+    return false;
+  }
+  if (::kill(pid, 0) != 0) {
+    return false;
+  }
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/%d/stat", static_cast<int>(pid));
+  FILE* stat = std::fopen(path, "r");
+  if (stat == nullptr) {
+    return false;
+  }
+  char buffer[256];
+  bool alive = true;
+  if (std::fgets(buffer, sizeof(buffer), stat) != nullptr) {
+    const char* close = std::strrchr(buffer, ')');
+    if (close != nullptr && close[1] == ' ') {
+      const char state = close[2];
+      alive = state != 'Z' && state != 'X';
+    }
+  }
+  std::fclose(stat);
+  return alive;
+}
 
 struct PanelCamera {
   double fit_width;
@@ -987,7 +1017,10 @@ void LoomDesktop::restore_app_runs() {
     return;
   }
   std::vector<loom::platform::EventEnvelope> events;
-  event_store_->load_events(kTimelineMaxEvents * 4, events);
+  // P8.2: recover every persisted lifecycle event (not a fixed count) so
+  // long histories and repeated launches are restored completely.
+  event_store_->load_events_range(0, 9223372036854775807LL, events,
+                                  "app.lifecycle");
   std::sort(events.begin(), events.end(),
             [](const loom::platform::EventEnvelope& a,
                const loom::platform::EventEnvelope& b) {
@@ -1021,6 +1054,7 @@ void LoomDesktop::restore_app_runs() {
     if (run == nullptr && event.payload.rfind("start", 0) == 0) {
       AppRun created;
       created.activity_id = activity_id;
+      created.application_id = app;
       created.label = app;
       created.pid = static_cast<pid_t>(std::atol(pid_text.c_str()));
       created.window_id = static_cast<uint64_t>(
@@ -1029,6 +1063,7 @@ void LoomDesktop::restore_app_runs() {
       created.end_ms = 0;
       created.status = status.empty() ? "Starting" : status;
       created.session_id = session;
+      created.correlation_id = activity_id;
       app_runs_.push_back(created);
       continue;
     }
@@ -1044,8 +1079,7 @@ void LoomDesktop::restore_app_runs() {
     if (run.end_ms != 0) {
       continue;
     }
-    const bool alive =
-        run.pid > 0 && ::kill(run.pid, 0) == 0 && errno != EPERM;
+    const bool alive = process_is_alive(run.pid);
     if (!alive) {
       run.end_ms = now_ms;
       run.status = "Crashed";
@@ -1109,6 +1143,7 @@ void LoomDesktop::poll_embedded_windows() {
       AppRun run;
       run.activity_id = "act-" + std::to_string(start_ms) + "-" +
                         std::to_string(++event_counter_);
+      run.application_id = label;
       run.label = label;
       run.pid = pid;
       run.window_id = window;
@@ -1116,13 +1151,15 @@ void LoomDesktop::poll_embedded_windows() {
       run.end_ms = 0;
       run.status = "Running";
       run.session_id = session_id_;
+      run.correlation_id = run.activity_id;
       app_runs_.push_back(run);
       known_windows.push_back(window);
       record_event("app.lifecycle",
                    "start activity_id=" + run.activity_id + " app=" + label +
                        " pid=" + std::to_string(pid) +
                        " window=" + std::to_string(window) +
-                       " session=" + session_id_ + " status=Running");
+                       " session=" + session_id_ + " app_id=" + label +
+                       " corr=" + run.correlation_id + " status=Running");
     }
   }
 }
@@ -1150,6 +1187,37 @@ void LoomDesktop::update_timeline_hud() {
   std::string text;
   if (!timeline_.initialized) {
     text = "时间轴 · 等待事件…";
+  } else if (!timeline_.selected_interval_id.empty()) {
+    // P8.5: show the selected activity interval details.
+    const AppRun* found = nullptr;
+    for (const AppRun& run : app_runs_) {
+      if (run.activity_id == timeline_.selected_interval_id) {
+        found = &run;
+        break;
+      }
+    }
+    if (found != nullptr) {
+      const int64_t wall_now =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
+      const int64_t end_ms = found->end_ms > 0 ? found->end_ms : wall_now;
+      const int64_t duration_s =
+          std::max<int64_t>(0, (end_ms - found->start_ms) / 1000);
+      char line[320];
+      std::snprintf(
+          line, sizeof(line),
+          "%s · PID %d · 窗口 0x%lx · %s→%s · %lld秒 · %s · %s · %s",
+          found->label.c_str(), static_cast<int>(found->pid),
+          static_cast<unsigned long>(found->window_id),
+          format_clock_ms(found->start_ms, false).c_str(),
+          found->end_ms > 0 ? format_clock_ms(found->end_ms, false).c_str()
+                            : "运行中",
+          static_cast<long long>(duration_s), found->status.c_str(),
+          found->exit_reason.empty() ? "-" : found->exit_reason.c_str(),
+          found->activity_id.c_str());
+      text = line;
+    }
   } else if (!timeline_.selected_event_id.empty()) {
     const loom::platform::EventEnvelope* found = nullptr;
     for (const auto& event : timeline_.events) {
@@ -1221,15 +1289,21 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     return;
   }
 
-  std::vector<loom::platform::EventEnvelope> loaded;
-  if (event_store_ != nullptr) {
-    event_store_->load_events(kTimelineMaxEvents, loaded);
-  }
+  const int64_t wall_now =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  // P8.3: query by time range instead of a fixed event count so long
+  // histories are never truncated and old data stays readable.
+  const int64_t range_center =
+      timeline_.replay ? static_cast<int64_t>(timeline_.replay_cursor_ms)
+                       : wall_now;
+  const int64_t range_ms =
+      std::max<int64_t>(kTimelineDefaultWindowMs, timeline_.window_ms * 2);
   std::vector<loom::platform::EventEnvelope> events;
-  for (auto& event : loaded) {
-    if (event.occurred_at_ms > 0) {
-      events.push_back(event);
-    }
+  if (event_store_ != nullptr) {
+    event_store_->load_events_range(range_center - range_ms,
+                                    range_center + range_ms, events);
   }
   std::sort(events.begin(), events.end(),
             [](const loom::platform::EventEnvelope& a,
@@ -1248,10 +1322,6 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     latest = std::max(latest, task.created_at_ms);
     latest = std::max(latest, task.updated_at_ms);
   }
-  const int64_t wall_now =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch())
-          .count();
   // The live view follows wall-clock time so markers drift left as time
   // passes; replay mode keeps the user's cursor instead.
   const int64_t anchor = std::max(latest, wall_now);
@@ -1315,6 +1385,9 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     int color = 0;
     std::string label;
     bool outline = false;
+    std::string interval_id;
+    std::string activity_id;
+    std::string source_type;
   };
   std::vector<Span> spans;
 
@@ -1339,6 +1412,9 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
     span.lane = static_cast<int>(track + 1);
     span.color = 1;
     span.label = run.label;
+    span.interval_id = run.activity_id;
+    span.activity_id = run.activity_id;
+    span.source_type = "app";
     spans.push_back(span);
   }
 
@@ -1381,10 +1457,29 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
         if (span.label.size() > 12) {
           span.label.resize(12);
         }
+        span.interval_id = "task-" + task.task_id;
+        span.activity_id = task.task_id;
+        span.source_type = "task";
         spans.push_back(span);
         break;
       }
     }
+  }
+
+  // Expose the spans for pointer hit-testing (P8.5).
+  timeline_.spans.clear();
+  for (const Span& span : spans) {
+    TimelineViewState::SpanState state;
+    state.x0 = span.x0;
+    state.x1 = span.x1;
+    state.lane = span.lane;
+    state.color = span.color;
+    state.outline = span.outline;
+    state.label = span.label;
+    state.interval_id = span.interval_id;
+    state.activity_id = span.activity_id;
+    state.source_type = span.source_type;
+    timeline_.spans.push_back(state);
   }
 
   XWindowAttributes surface_attrs = {};
@@ -1523,6 +1618,15 @@ void LoomDesktop::refresh_timeline_panel(bool force) {
                       height);
       cairo_stroke(cr);
       cairo_set_dash(cr, nullptr, 0, 0.0);
+      if (!timeline_.selected_interval_id.empty() &&
+          span.interval_id == timeline_.selected_interval_id) {
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.9);
+        cairo_set_line_width(cr, 2.0);
+        cairo_rectangle(cr, sx0 - 2.0, y - height / 2.0 - 2.0,
+                        std::max(2.0, sx1 - sx0) + 4.0, height + 4.0);
+        cairo_stroke(cr);
+        cairo_set_line_width(cr, 1.0);
+      }
       if (sx1 - sx0 > 26.0 && !span.label.empty()) {
         draw_text(sx0 + 3.0, y, span.label, 0.92, 0.96, 1.0, 0.95, 0);
       }
@@ -1887,6 +1991,42 @@ void LoomDesktop::handle_spatial_event(XEvent& event) {
       const double hit_y1 = std::max(1, attrs.height) - 6.0 - 14.0;
       const double hit_lane_h =
           (hit_y1 - hit_y0) / std::max(1, timeline_.lane_count);
+      // P8.5: hit-test activity intervals first (they are the primary
+      // selectable objects), then fall back to event markers.
+      std::size_t best_span = timeline_.spans.size();
+      for (std::size_t index = 0; index < timeline_.spans.size(); ++index) {
+        const TimelineViewState::SpanState& span = timeline_.spans[index];
+        const double sx0 = hit_x0 + (hit_x1 - hit_x0) * span.x0;
+        const double sx1 = hit_x0 + (hit_x1 - hit_x0) *
+                                        std::max(span.x1, span.x0 + 0.01);
+        const double sy =
+            hit_y0 + hit_lane_h * (static_cast<double>(span.lane) + 0.5);
+        const double half_h = std::max(6.0, hit_lane_h * 0.35);
+        if (event.xbutton.x >= sx0 - 2.0 && event.xbutton.x <= sx1 + 2.0 &&
+            std::abs(event.xbutton.y - sy) <= half_h) {
+          best_span = index;
+          break;
+        }
+      }
+      if (best_span < timeline_.spans.size()) {
+        const TimelineViewState::SpanState& span = timeline_.spans[best_span];
+        timeline_.selected_interval_id = span.interval_id;
+        timeline_.selected_event_id.clear();
+        if (operations_ != nullptr) {
+          loom::interaction::Operation op;
+          op.type = "timeline_select_interval";
+          op.origin = loom::interaction::OperationOrigin::Mouse;
+          op.operation_id = "timeline-select-interval-" +
+                            std::to_string(++event_counter_);
+          op.idempotency_key = op.operation_id;
+          op.params["interval_id"] = span.interval_id;
+          op.params["activity_id"] = span.activity_id;
+          op.params["source_type"] = span.source_type;
+          operations_->execute(op);
+        }
+        update_timeline_hud();
+        return;
+      }
       std::size_t best = timeline_.marks.size();
       double best_distance = 12.0;
       for (std::size_t index = 0; index < timeline_.marks.size(); ++index) {
@@ -2074,11 +2214,12 @@ const std::vector<CommandSpec>& command_specs() {
         {"task", "compare task <ID>", "按任务对比"}},
        {{"类型", "enum", "object|task"}, {"ID", "string", "对象或任务标识"}},
        "history"},
-      {"timeline", "时间轴回放/缩放/平移", "timeline replay|zoom|pan ...",
+      {"timeline", "时间轴回放/缩放/平移/选择", "timeline replay|zoom|pan|select ...",
        {{"replay", "timeline replay [on|off]", "回放开关"},
         {"zoom", "timeline zoom in|out", "缩放"},
-        {"pan", "timeline pan left|right [秒]", "平移"}},
-       {{"动作", "enum", "replay|zoom|pan"}}, "timeline"},
+        {"pan", "timeline pan left|right [秒]", "平移"},
+        {"select", "timeline select <activity_id>", "选择活动区间"}},
+       {{"动作", "enum", "replay|zoom|pan|select"}}, "timeline"},
       {"move", "通过命令移动对象空间位置", "move <对象ID> <x> <y> <z>",
        {}, {{"对象ID", "object", "对象标识"},
             {"x", "string", "X 坐标"}, {"y", "string", "Y 坐标"},
@@ -2449,6 +2590,21 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
   };
   operations_->register_operation(select_handler);
 
+  loom::interaction::OperationHandler interval_select_handler;
+  interval_select_handler.operation_type = "timeline_select_interval";
+  interval_select_handler.action = [this](
+                                       const loom::interaction::Operation& op) {
+    const auto it = op.params.find("interval_id");
+    if (it != op.params.end()) {
+      timeline_.selected_interval_id = it->second;
+      timeline_.selected_event_id.clear();
+    }
+    update_timeline_hud();
+    return loom::interaction::OperationResult::accepted(
+        op, "timeline interval select");
+  };
+  operations_->register_operation(interval_select_handler);
+
   loom::interaction::OperationHandler replay_handler;
   replay_handler.operation_type = "timeline_replay";
   replay_handler.action = [this](const loom::interaction::Operation& op) {
@@ -2660,8 +2816,16 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
       say("时间轴已平移");
       return loom::interaction::OperationResult::accepted(op, "时间轴已平移");
     }
+    if (action == "select") {
+      timeline_.selected_interval_id = value;
+      timeline_.selected_event_id.clear();
+      update_timeline_hud();
+      refresh_timeline_panel(true);
+      say(value.empty() ? "已取消选择" : "已选择活动区间: " + value);
+      return loom::interaction::OperationResult::accepted(op, "已选择活动区间");
+    }
     return loom::interaction::OperationResult::denied(
-        "用法: timeline replay|zoom|pan ...");
+        "用法: timeline replay|zoom|pan|select ...");
   };
   operations_->register_operation(timeline_command_handler);
 
@@ -2689,6 +2853,82 @@ std::vector<std::string> LoomDesktop::command_names() const {
 
 std::string LoomDesktop::command_help_text(const std::string& topic) const {
   return help_text(topic);
+}
+
+std::vector<LoomDesktop::TimelineTrack> LoomDesktop::timeline_tracks() const {
+  std::vector<TimelineTrack> tracks;
+  TimelineTrack main_track;
+  main_track.track_id = "main";
+  main_track.label = "主时间线";
+  main_track.type = "main";
+  main_track.order = 0;
+  tracks.push_back(main_track);
+  int order = 1;
+  for (const AppRun& run : app_runs_) {
+    bool found = false;
+    for (const TimelineTrack& track : tracks) {
+      if (track.track_id == run.label) {
+        found = true;
+        break;
+      }
+    }
+    if (found) {
+      continue;
+    }
+    TimelineTrack track;
+    track.track_id = run.label;
+    track.label = run.label;
+    track.type = "app";
+    track.order = order++;
+    tracks.push_back(track);
+  }
+  return tracks;
+}
+
+std::vector<LoomDesktop::TimelineInterval> LoomDesktop::timeline_intervals()
+    const {
+  std::vector<TimelineInterval> intervals;
+  // Application activity intervals: one per launch, projected from the real
+  // lifecycle records (never merged by application name).
+  for (const AppRun& run : app_runs_) {
+    TimelineInterval interval;
+    interval.interval_id = run.activity_id;
+    interval.track_id = run.label;
+    interval.activity_id = run.activity_id;
+    interval.label = run.label;
+    interval.start_ms = run.start_ms;
+    interval.end_ms = run.end_ms;
+    interval.status = run.status;
+    interval.source_type = "app";
+    intervals.push_back(interval);
+  }
+  // Task intervals follow their real created/updated timestamps.
+  if (task_store_ != nullptr) {
+    const std::vector<loom::task::Task> tasks = task_store_->load_all();
+    for (const loom::task::Task& task : tasks) {
+      TimelineInterval interval;
+      interval.interval_id = "task-" + task.task_id;
+      interval.track_id = "main";
+      interval.object_id = task.task_id;
+      interval.label = task.description;
+      interval.start_ms = task.created_at_ms;
+      interval.end_ms = task.updated_at_ms;
+      interval.status = loom::task::to_string(task.state);
+      interval.source_type = "task";
+      intervals.push_back(interval);
+    }
+  }
+  return intervals;
+}
+
+LoomDesktop::TimelineViewport LoomDesktop::timeline_viewport() const {
+  TimelineViewport viewport;
+  viewport.start_ms = timeline_.center_ms - timeline_.window_ms / 2;
+  viewport.end_ms = timeline_.center_ms + timeline_.window_ms / 2;
+  viewport.zoom = static_cast<double>(kTimelineDefaultWindowMs) /
+                  static_cast<double>(std::max<int64_t>(1, timeline_.window_ms));
+  viewport.offset_ms = timeline_.center_ms;
+  return viewport;
 }
 
 void LoomDesktop::simulate_display_change(
@@ -5070,6 +5310,15 @@ void LoomDesktop::sync_embedded_applications() {
         XFree(children);
       }
       if (!in_any_host) {
+        // Find the pid for this target before removing it from tracking so we
+        // can tell a single window closing from the whole process exiting.
+        pid_t target_pid = 0;
+        for (const auto& entry : embedded_pids_) {
+          if (entry.first == target) {
+            target_pid = entry.second;
+            break;
+          }
+        }
         // Application exited abnormally or its window was replaced: detach the
         // target back to the root so no stale child / owned id remains under
         // the central container (P0-C requirement 10).
@@ -5078,9 +5327,7 @@ void LoomDesktop::sync_embedded_applications() {
         const std::size_t idx =
             std::find(embedded_targets_.begin(), embedded_targets_.end(),
                       target) - embedded_targets_.begin();
-        if (idx == embedded_targets_.size()) {
-          // target was not tracked (already cleaned elsewhere); nothing to do.
-        } else {
+        if (idx != embedded_targets_.size()) {
           embedded_targets_.erase(embedded_targets_.begin() + idx,
                                   embedded_targets_.begin() + idx + 1);
         }
@@ -5092,30 +5339,54 @@ void LoomDesktop::sync_embedded_applications() {
             ++pid_index;
           }
         }
-        if (embedded_targets_.empty() && !central_app_.empty()) {
-          // The embedded application closed itself; forget it so the next
-          // session does not try to restore a dead program.
-          central_app_.clear();
+        // P8.2: distinguish a single window closing from the whole process
+        // exiting. A window close ends only that window's interval; a process
+        // exit ends every interval still open for the pid.
           const int64_t end_ms =
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::system_clock::now().time_since_epoch())
                   .count();
-          for (AppRun& run : app_runs_) {
-            if (run.end_ms == 0) {
-              run.end_ms = end_ms;
-              run.status = "Exited";
-              run.exit_reason = "window closed";
-              record_event("app.lifecycle",
-                           "end activity_id=" + run.activity_id +
-                               " app=" + run.label +
-                               " pid=" + std::to_string(run.pid) +
-                               " end_ms=" + std::to_string(end_ms) +
-                               " status=Exited reason=window-closed");
-            }
+        const bool process_alive = process_is_alive(target_pid);
+        for (AppRun& run : app_runs_) {
+          if (run.end_ms != 0) {
+            continue;
           }
+          if (run.window_id == target) {
+            run.end_ms = end_ms;
+            run.status = process_alive ? "Exited" : "Crashed";
+            run.exit_reason = process_alive ? "window closed" : "process gone";
+            record_event("app.lifecycle",
+                         "end activity_id=" + run.activity_id +
+                             " app=" + run.label +
+                             " pid=" + std::to_string(run.pid) +
+                             " window=" + std::to_string(run.window_id) +
+                             " end_ms=" + std::to_string(end_ms) +
+                             " status=" + run.status +
+                             " reason=" + run.exit_reason);
+          } else if (!process_alive && target_pid > 0 &&
+                     run.pid == target_pid) {
+            run.end_ms = end_ms;
+            run.status = "Crashed";
+            run.exit_reason = "process gone";
+            record_event("app.lifecycle",
+                         "end activity_id=" + run.activity_id +
+                             " app=" + run.label +
+                             " pid=" + std::to_string(run.pid) +
+                             " end_ms=" + std::to_string(end_ms) +
+                             " status=Crashed reason=process-gone");
+          }
+        }
+        if (!process_alive && embedded_targets_.empty()) {
+          // The embedded application process is gone; forget it so the next
+          // session does not try to restore a dead program.
+          central_app_.clear();
           record_event("desktop.app", "exit");
           save_profile();
           refresh_central_panel();
+        } else if (embedded_targets_.empty()) {
+          // A window closed but the process is still alive: keep central_app_
+          // so the desktop can restore it, and keep the activity open.
+          save_profile();
         }
         continue;
       }
@@ -5523,6 +5794,7 @@ void LoomDesktop::embed_application(const std::string& label) {
     AppRun run;
     run.activity_id = "act-" + std::to_string(start_ms) + "-" +
                       std::to_string(++event_counter_);
+    run.application_id = label;
     run.label = label;
     run.pid = pid;
     run.window_id = static_cast<uint64_t>(target);
@@ -5530,12 +5802,14 @@ void LoomDesktop::embed_application(const std::string& label) {
     run.end_ms = 0;
     run.status = "Running";
     run.session_id = session_id_;
+    run.correlation_id = run.activity_id;
     app_runs_.push_back(run);
     record_event("app.lifecycle",
                  "start activity_id=" + run.activity_id + " app=" + label +
                      " pid=" + std::to_string(pid) +
                      " window=" + std::to_string(run.window_id) +
-                     " session=" + session_id_ + " status=Running");
+                     " session=" + session_id_ + " app_id=" + label +
+                     " corr=" + run.correlation_id + " status=Running");
   }
   record_event("desktop.app", "app=" + label);
   if (logger_) {
