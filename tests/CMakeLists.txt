@@ -42,6 +42,10 @@ add_executable(multiwin_tool multiwin.cc)
 target_link_libraries(multiwin_tool PRIVATE X11::X11)
 add_executable(test_multiwin test_multiwin.cc)
 target_link_libraries(test_multiwin PRIVATE loom-desktop-core)
+add_executable(test_timeline test_timeline.cc)
+target_link_libraries(test_timeline PRIVATE loom-desktop-core)
+add_executable(test_crash test_crash.cc)
+target_link_libraries(test_crash PRIVATE loom-desktop-core)
 
 target_link_libraries(test_graphics PRIVATE loom-graphics)
 
@@ -80,6 +84,8 @@ add_test(NAME desktop_e2e COMMAND test_desktop_e2e)
 add_test(NAME app_lifecycle COMMAND test_app_lifecycle)
 add_test(NAME persist COMMAND test_persist)
 add_test(NAME multiwin COMMAND test_multiwin)
+add_test(NAME timeline COMMAND test_timeline)
+add_test(NAME crash COMMAND test_crash)
 
 # X11 integration wrappers (P0-F): run the X11 tooling only when a DISPLAY
 # is available and the tool exists; otherwise SKIP so the suite remains

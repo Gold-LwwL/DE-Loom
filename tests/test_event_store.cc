@@ -62,6 +62,56 @@ int main() {
   assert(store.load_events_matching("abc", matched) == 1);
   assert(matched[0].event_id == "evt-2");
 
+  // Time-range query (P8.3): arbitrary windows, type filter and ordering.
+  for (int i = 0; i < 20; ++i) {
+    EventEnvelope range_event;
+    range_event.event_id = "range-" + std::to_string(i);
+    range_event.event_type = i % 2 == 0 ? "range.even" : "range.odd";
+    range_event.source_id = "loom-test";
+    range_event.payload = "i=" + std::to_string(i);
+    range_event.occurred_at_ms = 10000 + i * 100;
+    assert(store.add_event(range_event));
+  }
+  std::vector<EventEnvelope> range_events;
+  const int total =
+      store.load_events_range(10000, 10000 + 19 * 100, range_events);
+  assert(total == 20);
+  assert(range_events.front().occurred_at_ms == 10000);
+  assert(range_events.back().occurred_at_ms == 10000 + 19 * 100);
+  // Ascending order.
+  for (std::size_t i = 1; i < range_events.size(); ++i) {
+    assert(range_events[i].occurred_at_ms >=
+           range_events[i - 1].occurred_at_ms);
+  }
+  std::vector<EventEnvelope> even_events;
+  assert(store.load_events_range(0, 100000, even_events, "range.even") == 10);
+  std::vector<EventEnvelope> empty_range;
+  assert(store.load_events_range(50000, 60000, empty_range) == 0);
+
+  // Bounded per-type load (newest first) must not scan the whole table.
+  std::vector<EventEnvelope> newest;
+  assert(store.load_events_by_type("range.even", 3, newest) == 3);
+  assert(newest.front().occurred_at_ms == 10000 + 18 * 100);
+
+  // Long history (P8.7 test F): more than 1000 events, old data still
+  // readable through a time-range query (no fixed-count truncation).
+  for (int i = 0; i < 1200; ++i) {
+    EventEnvelope long_event;
+    long_event.event_id = "long-" + std::to_string(i);
+    long_event.event_type = "long.history";
+    long_event.source_id = "loom-test";
+    long_event.payload = "i=" + std::to_string(i);
+    long_event.occurred_at_ms = 20000 + i;
+    assert(store.add_event(long_event));
+  }
+  std::vector<EventEnvelope> old_events;
+  assert(store.load_events_range(20000, 20100, old_events) == 101);
+  assert(old_events.front().event_id == "long-0");
+  assert(old_events.back().event_id == "long-100");
+  std::vector<EventEnvelope> all_long;
+  assert(store.load_events_range(0, 9223372036854775807LL, all_long,
+                                 "long.history") == 1200);
+
   store.close();
   std::printf("event_store_test OK\n");
   return 0;
