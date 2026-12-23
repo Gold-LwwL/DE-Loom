@@ -60,5 +60,30 @@ Worker 不能绕过权限系统执行未授权操作。
 
 ## 8. Brain 的边界
 
+Brain 只创建任务提案，不直接执行。用户确认后任务才进入 Scheduler。
+
+## 9. P10 WorkerRegistry
+
+Scheduler 通过 `WorkerRegistry` 按 execution type 创建 Worker：
+
+```text
+object_lookup
+application_action
+command_execution
+document_operation
+```
+
+注册信息包含名称、版本、描述和能力列表。重复注册返回失败，未注册类型
+返回空 Worker，旧 `WorkerFactory` 仅作为兼容回退。
+
+Worker 事件会进入 EventBus：
+
+- `scheduler.worker.registered`
+- `worker.started`
+- `worker.completed`
+- `worker.failed`
+
+`StateCollector` 据此维护 Worker 的注册、运行、完成和失败状态。
+
 Brain 决定任务目标和协调策略；Task Engine 管任务事实；Scheduler
 管资源分配；Worker 做实际工作。四者职责不可混淆。

@@ -50,5 +50,22 @@ archive[7z]
 
 ## 5. 用户交互统一入口
 
+命令、快捷键和桌面请求最终进入统一 Operation Engine。Brain 只把用户请求
+转换为任务提案，不直接执行命令。
+
+## 6. P10 任务分发
+
+用户请求经 Brain 分类后进入不同 execution type：
+
+| 请求 | execution type | Worker |
+|---|---|---|
+| 打开终端/浏览器/编辑器 | `application_action` | ApplicationActionWorker |
+| 检查磁盘/内存/系统 | `command_execution` | CommandWorker |
+| 打开/读取文档 | `document_operation` | DocumentWorker |
+| 查找/定位对象 | `object_lookup` | ObjectLookupWorker |
+
+`CommandWorker` 只执行白名单命令，禁止 shell 元字符和路径穿越。
+`DocumentWorker` 当前支持读取，保存/编辑会明确返回 unsupported。
+
 Brain 管理全局问题、确认和通知；Interaction 层负责具体 UI 呈现。Brain
 不直接依赖某个面板控件。用户可从桌面通知、时间轴、命令面板或任务详情回答同一个持久化问题。

@@ -68,6 +68,10 @@ class Brain {
 
   PatrolResult patrol();
 
+  // Current state observed by the session StateCollector. The snapshot is a
+  // point-in-time view; callers must not treat it as historical fact.
+  StateCollector::Snapshot state_snapshot() const;
+
   // Recovery report after loading persisted state (restart reconciliation).
   struct RecoveryReport {
     int active_tasks = 0;

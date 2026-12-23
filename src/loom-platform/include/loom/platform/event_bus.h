@@ -25,6 +25,10 @@ class EventBus {
   // Subscribes a handler. Idempotent: handlers are appended to subscribers.
   void subscribe(const std::string& subscriber_id, Handler handler);
 
+  // Removes every handler registered under subscriber_id. Safe to call from
+  // module teardown; unknown ids are ignored.
+  void unsubscribe(const std::string& subscriber_id);
+
   // Publishes an envelope to all subscribers and queues it for replay.
   void publish(const EventEnvelope& event);
 

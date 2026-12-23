@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "loom/platform/event_bus.h"
+
 namespace loom::platform {
 
 namespace {
@@ -107,41 +109,53 @@ void EventStore::close() {
 }
 
 bool EventStore::add_event(const EventEnvelope& event) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (db_ == nullptr) {
-    return false;
+  EventBus* bus = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_ == nullptr) {
+      return false;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT OR REPLACE INTO loom_events ("
+        "event_id, event_type, schema_version, occurred_at_ms, payload, source_id, "
+        "severity, observed_at_ms, correlation_id, causation_id) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);";
+    int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) {
+      std::fprintf(stderr, "loom-platform: add_event prepare failed: %s\n",
+                   sqlite3_errmsg(db_));
+      return false;
+    }
+    const std::string sev = severity_to_text(event.severity);
+    sqlite3_bind_text(stmt, 1, event.event_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, event.event_type.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, event.schema_version);
+    sqlite3_bind_int64(stmt, 4, event.occurred_at_ms);
+    sqlite3_bind_text(stmt, 5, event.payload.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, event.source_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, sev.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 8, event.observed_at_ms);
+    sqlite3_bind_text(stmt, 9, event.correlation_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 10, event.causation_id.c_str(), -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+      std::fprintf(stderr, "loom-platform: add_event step failed: %s\n",
+                   sqlite3_errmsg(db_));
+      return false;
+    }
+    bus = bus_;
   }
-  sqlite3_stmt* stmt = nullptr;
-  const char* sql =
-      "INSERT OR REPLACE INTO loom_events ("
-      "event_id, event_type, schema_version, occurred_at_ms, payload, source_id, "
-      "severity, observed_at_ms, correlation_id, causation_id) "
-      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);";
-  int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
-  if (rc != SQLITE_OK) {
-    std::fprintf(stderr, "loom-platform: add_event prepare failed: %s\n",
-                 sqlite3_errmsg(db_));
-    return false;
-  }
-  const std::string sev = severity_to_text(event.severity);
-  sqlite3_bind_text(stmt, 1, event.event_id.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(stmt, 2, event.event_type.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_int(stmt, 3, event.schema_version);
-  sqlite3_bind_int64(stmt, 4, event.occurred_at_ms);
-  sqlite3_bind_text(stmt, 5, event.payload.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(stmt, 6, event.source_id.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(stmt, 7, sev.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_int64(stmt, 8, event.observed_at_ms);
-  sqlite3_bind_text(stmt, 9, event.correlation_id.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(stmt, 10, event.causation_id.c_str(), -1, SQLITE_TRANSIENT);
-  rc = sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-  if (rc != SQLITE_DONE) {
-    std::fprintf(stderr, "loom-platform: add_event step failed: %s\n",
-                 sqlite3_errmsg(db_));
-    return false;
+  if (bus != nullptr) {
+    bus->publish(event);
   }
   return true;
+}
+
+void EventStore::set_event_bus(EventBus* bus) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  bus_ = bus;
 }
 
 int EventStore::load_events(int n, std::vector<EventEnvelope>& out) const {

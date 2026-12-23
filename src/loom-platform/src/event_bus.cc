@@ -9,9 +9,26 @@ EventBus::~EventBus() = default;
 
 void EventBus::subscribe(const std::string& subscriber_id, Handler handler) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (handler) {
-    subscribers_.push_back({subscriber_id, std::move(handler)});
+  if (!handler) {
+    return;
   }
+  for (auto& subscriber : subscribers_) {
+    if (subscriber.first == subscriber_id) {
+      subscriber.second = std::move(handler);
+      return;
+    }
+  }
+  subscribers_.push_back({subscriber_id, std::move(handler)});
+}
+
+void EventBus::unsubscribe(const std::string& subscriber_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  subscribers_.erase(
+      std::remove_if(subscribers_.begin(), subscribers_.end(),
+                     [&subscriber_id](const auto& subscriber) {
+                       return subscriber.first == subscriber_id;
+                     }),
+      subscribers_.end());
 }
 
 void EventBus::publish(const EventEnvelope& event) {
@@ -37,7 +54,12 @@ void EventBus::publish(const EventEnvelope& event) {
     }
   }
   for (const auto& handler : handlers) {
-    handler(event);
+    try {
+      handler(event);
+    } catch (...) {
+      // A subscriber failure must not prevent other subscribers from seeing
+      // the event or corrupt the publisher's state.
+    }
   }
 }
 

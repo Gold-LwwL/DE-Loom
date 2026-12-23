@@ -388,6 +388,8 @@ bool SessionRuntime::start(const std::string& state_dir, std::string* error) {
   config.module_registrars.push_back(add(impl_->brain_module.get()));
   config.module_registrars.push_back(add(impl_->scheduler_module.get()));
   impl_->runtime = std::make_unique<ApplicationRuntime>(config);
+  impl_->events->set_event_bus(&impl_->runtime->event_bus());
+  impl_->collector->subscribe(impl_->runtime->event_bus());
   const bool runtime_ok = impl_->runtime->start();
   const auto state = impl_->runtime->state();
   const bool core_ok =

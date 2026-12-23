@@ -22,6 +22,8 @@
 #include "loom/manual/manual.h"
 #include "loom/schedule/scheduler.h"
 #include "loom/schedule/worker.h"
+#include "loom/schedule/builtin_workers.h"
+#include "loom/integration/application_registry.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -218,6 +220,26 @@ class ObjectLookupWorker final : public loom::schedule::Worker {
   loom::task::Task task_;
 };
 
+std::map<std::string, std::string> parse_task_parameters(
+    const std::string& parameters) {
+  std::map<std::string, std::string> result;
+  std::size_t start = 0;
+  while (start <= parameters.size()) {
+    const std::size_t end = parameters.find(';', start);
+    const std::string item =
+        parameters.substr(start, end == std::string::npos
+                                     ? std::string::npos
+                                     : end - start);
+    const std::size_t equals = item.find('=');
+    if (equals != std::string::npos) {
+      result[item.substr(0, equals)] = item.substr(equals + 1);
+    }
+    if (end == std::string::npos) break;
+    start = end + 1;
+  }
+  return result;
+}
+
 constexpr int kSpatialPanelCount = 5;
 constexpr int kHeaderIndex = 0;
 constexpr int kNavigationIndex = 1;
@@ -313,7 +335,7 @@ void place_camera(graphics3d::Camera& camera, const PanelCamera& params,
 
 LoomDesktop::LoomDesktop(const DesktopConfig& config, Logging* logger)
     : display_(), title_(config.display_name.empty() ? "loom" : config.display_name),
-      logger_(logger) {
+      logger_(logger), ui_thread_id_(std::this_thread::get_id()) {
   // WM capability detection for EWMH fullscreen requests (P1.1).
   wm_info_ = x11::WmDetector(display_).info();
   // Fullscreen mode: auto (default: fullscreen when no EWMH WM; widget
@@ -348,6 +370,8 @@ LoomDesktop::LoomDesktop(const DesktopConfig& config, Logging* logger)
 }
 
 LoomDesktop::~LoomDesktop() {
+  record_event("desktop.shutdown", "reason=desktop destructor");
+  process_pending_application_actions();
   stop_scheduler();
   monitor_running_ = false;
   if (monitor_thread_.joinable()) {
@@ -543,6 +567,9 @@ void LoomDesktop::create_layout() {
                   screen_w, screen_h);
     logger_->info(line);
   }
+  record_event("desktop.started",
+               "layout=5 regions=5 size=" + std::to_string(screen_w) + "x" +
+                   std::to_string(screen_h));
   install_shortcut_grabs();
 }
 
@@ -695,6 +722,8 @@ bool LoomDesktop::adjust_layout_region(const std::string& name, int size) {
   layout_engine_.resize(tracked_main_w_, tracked_main_h_);
   sync_layout_children();
   sync_embedded_applications();
+  record_event("desktop.layout.changed",
+               "region=" + name + " size=" + std::to_string(size));
   return true;
 }
 
@@ -1130,6 +1159,9 @@ void LoomDesktop::init_spatial_panels() {
 
 void LoomDesktop::set_event_store(loom::platform::EventStore* store) {
   event_store_ = store;
+  if (application_registry_ != nullptr) {
+    application_registry_->set_event_store(event_store_);
+  }
   restore_app_runs();
 }
 
@@ -1282,6 +1314,11 @@ void LoomDesktop::poll_embedded_windows() {
                        " window=" + std::to_string(window) +
                        " session=" + session_id_ + " app_id=" + label +
                        " corr=" + run.correlation_id + " status=Running");
+      if (application_registry_ != nullptr) {
+        application_registry_->record_window(label, window, pid);
+        application_registry_->update_state(
+            label, loom::integration::ApplicationState::Running, "window mapped");
+      }
     }
   }
 }
@@ -1901,6 +1938,9 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
                                     loom::schedule::Scheduler* scheduler,
                                     loom::interaction::OperationEngine* operations,
                                     loom::platform::QuestionStore* questions) {
+  if (application_registry_ == nullptr) {
+    set_application_registry(nullptr);
+  }
   brain_ = brain;
   scheduler_ = scheduler;
   operations_ = operations;
@@ -2423,12 +2463,233 @@ void LoomDesktop::set_task_services(loom::brain::Brain* brain,
   operations_->register_operation(timeline_command_handler);
 
   if (scheduler_ != nullptr) {
+    auto& workers = scheduler_->registry();
+    workers.register_worker(
+        "object_lookup",
+        [this](const loom::schedule::ExecutionRequest&,
+               const loom::task::Task& task) {
+          return std::make_unique<ObjectLookupWorker>(object_store_, task_store_,
+                                                      task);
+        },
+        {"object_lookup", "object_lookup", "1.0",
+         "query, locate and inspect objects and tasks",
+         {"query", "locate", "inspect"}});
+    workers.register_worker(
+        "application_action",
+        [this](const loom::schedule::ExecutionRequest& request,
+               const loom::task::Task&) {
+          return loom::schedule::make_application_worker(
+              request, [this](const std::string& action,
+                              const std::string& application_id,
+                              const std::vector<std::string>& args,
+                              const std::vector<std::pair<std::string, std::string>>& env) {
+                std::map<std::string, std::string> params;
+                if (!args.empty()) {
+                  std::string joined;
+                  for (const auto& arg : args) {
+                    if (!joined.empty()) joined += " ";
+                    joined += arg;
+                  }
+                  params["args"] = joined;
+                }
+                for (const auto& [key, value] : env) {
+                  params["env." + key] = value;
+                }
+                std::string error;
+                const bool ok =
+                    application_registry_ != nullptr &&
+                    application_registry_->perform(application_id, action,
+                                                   params, &error);
+                return loom::schedule::WorkerResult{
+                    ok, ok ? "application action completed" : "", error, !ok};
+              });
+        },
+        {"application_action", "application_action", "1.0",
+         "launch, close and inspect registered applications",
+         {"launch", "close", "status"}});
+    workers.register_worker(
+        "command_execution",
+        [](const loom::schedule::ExecutionRequest& request,
+           const loom::task::Task&) {
+          return loom::schedule::make_command_worker(request);
+        },
+        {"command_execution", "command_execution", "1.0",
+         "execute allow-listed system inspection commands",
+         {"execute", "inspect_result"}});
+    workers.register_worker(
+        "document_operation",
+        [](const loom::schedule::ExecutionRequest& request,
+           const loom::task::Task&) {
+          return loom::schedule::make_document_worker(request);
+        },
+        {"document_operation", "document_operation", "1.0",
+         "open and read native documents",
+         {"open", "read"}});
     scheduler_->set_worker_factory(
         [this](const loom::schedule::ExecutionRequest&,
                const loom::task::Task& task) {
           return std::make_unique<ObjectLookupWorker>(object_store_, task_store_,
                                                       task);
         });
+  }
+}
+
+void LoomDesktop::set_application_registry(
+    loom::integration::ApplicationRegistry* registry) {
+  application_registry_ = registry;
+  if (application_registry_ == nullptr) {
+    if (!owned_application_registry_) {
+      owned_application_registry_ =
+          std::make_unique<loom::integration::ApplicationRegistry>();
+    }
+    application_registry_ = owned_application_registry_.get();
+  }
+  application_registry_->set_event_store(event_store_);
+
+  auto register_app = [this](const std::string& id, const std::string& name,
+                             const std::string& executable,
+                             const std::vector<std::string>& actions) {
+    if (application_registry_->has_application(id)) {
+      return;
+    }
+    auto adapter = std::make_unique<loom::integration::X11ApplicationAdapter>(
+        id,
+        loom::integration::ApplicationCapability{id, "1.0", actions},
+        [this, id](const loom::integration::ApplicationLaunchSpec& spec,
+                   std::string* error) {
+          std::vector<std::pair<std::string, std::string>> env(spec.env.begin(),
+                                                               spec.env.end());
+          return perform_application_action("launch", id, spec.args, env,
+                                            8000, error);
+        },
+        [this, id](int timeout_ms, std::string* error) {
+          (void)timeout_ms;
+          return perform_application_action("close", id, {}, {}, 8000, error);
+        },
+        [this](const std::string& action,
+               const std::map<std::string, std::string>&,
+               std::string* error) {
+          if (action == "status") {
+            return true;
+          }
+          if (error) *error = "unsupported application action: " + action;
+          return false;
+        },
+        [this, id]() {
+          for (const auto& run : app_runs_) {
+            if (run.label == id && run.end_ms == 0) {
+              return loom::integration::ApplicationState::Running;
+            }
+          }
+          return loom::integration::ApplicationState::Stopped;
+        },
+        [this, id]() {
+          for (const auto& run : app_runs_) {
+            if (run.label == id && run.end_ms == 0) {
+              return run.pid;
+            }
+          }
+          return static_cast<pid_t>(0);
+        },
+        [this, id]() {
+          for (const auto& run : app_runs_) {
+            if (run.label == id && run.end_ms == 0) {
+              return run.window_id;
+            }
+          }
+          return static_cast<uint64_t>(0);
+        });
+    application_registry_->register_application(id, name, executable,
+                                                std::move(adapter));
+  };
+  register_app("xterm", "XTerm", "xterm", {"launch", "close", "status"});
+  register_app("terminal", "Terminal", "xterm", {"launch", "close", "status"});
+  register_app("vim", "Vim", "gvim", {"launch", "close", "status"});
+  register_app("nano", "Nano", "xterm", {"launch", "close", "status"});
+  register_app("emacs", "Emacs", "emacs", {"launch", "close", "status"});
+  register_app("htop", "htop", "xterm", {"launch", "close", "status"});
+  register_app("top", "top", "xterm", {"launch", "close", "status"});
+  register_app("bash", "Bash", "xterm", {"launch", "close", "status"});
+  register_app("sh", "Sh", "xterm", {"launch", "close", "status"});
+  register_app("firefox", "Firefox", "firefox", {"launch", "close", "status"});
+  register_app("gimp", "GIMP", "gimp", {"launch", "close", "status"});
+}
+
+bool LoomDesktop::perform_application_action(
+    const std::string& action, const std::string& application_id,
+    const std::vector<std::string>& args,
+    const std::vector<std::pair<std::string, std::string>>& env,
+    int timeout_ms, std::string* error) {
+  auto execute = [&]() -> std::pair<bool, std::string> {
+    if (action == "launch" || action == "start") {
+      embed_application(application_id, args, &env);
+      bool ok = false;
+      for (const auto& run : app_runs_) {
+        if (run.label == application_id && run.end_ms == 0) {
+          ok = true;
+          break;
+        }
+      }
+      return {ok, ok ? "" : "application window was not embedded"};
+    }
+    if (action == "close" || action == "stop") {
+      const bool ok = close_embedded_application(application_id);
+      return {ok, ok ? "" : "application is not embedded"};
+    }
+    return {false, "unsupported application action: " + action};
+  };
+
+  if (std::this_thread::get_id() == ui_thread_id_) {
+    const auto result = execute();
+    if (error) *error = result.second;
+    return result.first;
+  }
+
+  auto pending = std::make_shared<PendingAppAction>();
+  pending->action = action;
+  pending->application_id = application_id;
+  pending->args = args;
+  pending->env = env;
+  auto future = pending->promise.get_future();
+  {
+    std::lock_guard<std::mutex> lock(app_action_mutex_);
+    pending_app_actions_.push_back(pending);
+  }
+  if (future.wait_for(std::chrono::milliseconds(timeout_ms)) !=
+      std::future_status::ready) {
+    if (error) *error = "application action timeout";
+    return false;
+  }
+  const auto result = future.get();
+  if (error) *error = result.second;
+  return result.first;
+}
+
+void LoomDesktop::process_pending_application_actions() {
+  std::deque<std::shared_ptr<PendingAppAction>> pending;
+  {
+    std::lock_guard<std::mutex> lock(app_action_mutex_);
+    pending.swap(pending_app_actions_);
+  }
+  for (auto& action : pending) {
+    std::pair<bool, std::string> result;
+    if (action->action == "launch" || action->action == "start") {
+      embed_application(action->application_id, action->args, &action->env);
+      bool ok = false;
+      for (const auto& run : app_runs_) {
+        if (run.label == action->application_id && run.end_ms == 0) {
+          ok = true;
+          break;
+        }
+      }
+      result = {ok, ok ? "" : "application window was not embedded"};
+    } else if (action->action == "close" || action->action == "stop") {
+      const bool ok = close_embedded_application(action->application_id);
+      result = {ok, ok ? "" : "application is not embedded"};
+    } else {
+      result = {false, "unsupported application action: " + action->action};
+    }
+    action->promise.set_value(result);
   }
 }
 
@@ -3961,6 +4222,11 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       request.task_id = task.task_id;
       request.worker_name = task.execution.empty() ? "object_lookup"
                                                    : task.execution;
+      request.execution_type = request.worker_name;
+      request.request_text = task.description;
+      request.priority = task.priority;
+      request.created_at_ms = task.created_at_ms;
+      request.parameters = parse_task_parameters(task.parameters);
       request.correlation_id =
           "run-" + std::to_string(now_ms) + "-" + task.task_id;
       request.causation_id = "";
@@ -3978,6 +4244,9 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
     {
       std::lock_guard<std::mutex> lock(scheduler_mutex_);
       scheduler_report_.clear();
+    }
+    if (scheduler_thread_.joinable()) {
+      scheduler_thread_.join();
     }
     scheduler_thread_ = std::thread([this]() {
       const auto report = scheduler_->run_until_idle();
@@ -5786,11 +6055,43 @@ void LoomDesktop::embed_central_application() {
 }
 
 void LoomDesktop::close_embedded_applications() {
+  close_embedded_applications_matching(nullptr);
+}
+
+bool LoomDesktop::close_embedded_application(
+    const std::string& application_id) {
+  return close_embedded_applications_matching(&application_id);
+}
+
+bool LoomDesktop::close_embedded_applications_matching(
+    const std::string* application_id) {
   Display* dpy = display_.display();
+  std::vector<std::pair<uint64_t, pid_t>> targets;
+  if (application_id == nullptr) {
+    targets = embedded_pids_;
+  } else {
+    for (const auto& run : app_runs_) {
+      if (run.label == *application_id && run.end_ms == 0) {
+        targets.emplace_back(run.window_id, run.pid);
+      }
+    }
+    if (targets.empty() && application_registry_ != nullptr) {
+      loom::integration::ApplicationRecord record;
+      if (application_registry_->get(*application_id, record) &&
+          record.window_id != 0) {
+        for (const auto& entry : embedded_pids_) {
+          if (entry.first == record.window_id) {
+            targets.push_back(entry);
+          }
+        }
+      }
+    }
+  }
+  if (targets.empty()) {
+    return false;
+  }
   std::vector<pid_t> signalled;
-  for (const auto& entry : embedded_pids_) {
-    const uint64_t target = entry.first;
-    const pid_t pid = entry.second;
+  for (const auto& [target, pid] : targets) {
     if (pid > 0 && ::kill(pid, 0) == 0) {
       ::kill(pid, SIGTERM);
       signalled.push_back(pid);
@@ -5819,6 +6120,9 @@ void LoomDesktop::close_embedded_applications() {
     bool closed_run = false;
     for (AppRun& run : app_runs_) {
       if (run.end_ms == 0) {
+        if (application_id != nullptr && run.label != *application_id) {
+          continue;
+        }
         run.end_ms = end_ms;
         run.status = "Exited";
         run.exit_reason = "user close";
@@ -5834,10 +6138,33 @@ void LoomDesktop::close_embedded_applications() {
     if (closed_run) {
       record_event("desktop.app", "exit");
     }
+    if (application_registry_ != nullptr) {
+      for (const AppRun& run : app_runs_) {
+        if (run.end_ms != 0 &&
+            (application_id == nullptr || run.label == *application_id)) {
+          application_registry_->update_state(
+              run.label, loom::integration::ApplicationState::Stopped,
+              "user close");
+        }
+      }
+    }
   }
-  embedded_targets_.clear();
-  embedded_pids_.clear();
-  central_app_.clear();
+  for (const auto& [target, pid] : targets) {
+    (void)pid;
+    embedded_targets_.erase(
+        std::remove(embedded_targets_.begin(), embedded_targets_.end(), target),
+        embedded_targets_.end());
+    embedded_pids_.erase(
+        std::remove_if(embedded_pids_.begin(), embedded_pids_.end(),
+                       [target](const auto& entry) {
+                         return entry.first == target;
+                       }),
+        embedded_pids_.end());
+  }
+  if (application_id == nullptr || central_app_ == *application_id) {
+    central_app_.clear();
+  }
+  return true;
 }
 
 void LoomDesktop::focus_embedded_application() {
@@ -5845,6 +6172,17 @@ void LoomDesktop::focus_embedded_application() {
     XSetInputFocus(display_.display(), embedded_targets_.back(),
                    RevertToParent, CurrentTime);
     XSync(display_.display(), False);
+    std::string focused;
+    for (const auto& run : app_runs_) {
+      if (run.end_ms == 0 &&
+          run.window_id == embedded_targets_.back()) {
+        focused = run.label;
+        break;
+      }
+    }
+    if (!focused.empty()) {
+      record_event("desktop.focus.changed", "app=" + focused);
+    }
   }
 }
 
@@ -5949,7 +6287,9 @@ std::vector<std::string> default_app_args(const std::string& label) {
 // application is simply not tracked. Launched processes are always
 // registered for safe teardown on exit via EmbeddingPolicy.
 void LoomDesktop::embed_application(const std::string& label,
-                                    const std::vector<std::string>& launch_args) {
+                                    const std::vector<std::string>& launch_args,
+                                    const std::vector<std::pair<std::string, std::string>>*
+                                        extra_env) {
   Display* dpy = display_.display();
 
   pid_t pid = fork();
@@ -5969,6 +6309,11 @@ void LoomDesktop::embed_application(const std::string& label,
     const auto app_env_it = app_envs_.find(label);
     if (app_env_it != app_envs_.end()) {
       for (const auto& env : app_env_it->second) {
+        envs.push_back(env);
+      }
+    }
+    if (extra_env != nullptr) {
+      for (const auto& env : *extra_env) {
         envs.push_back(env);
       }
     }
@@ -6094,6 +6439,10 @@ void LoomDesktop::embed_application(const std::string& label,
                  "start activity_id=act-failed-" + std::to_string(pid) +
                      " app=" + label + " pid=" + std::to_string(pid) +
                      " session=" + session_id_ + " status=Crashed reason=no-window");
+    if (application_registry_ != nullptr) {
+      application_registry_->update_state(
+          label, loom::integration::ApplicationState::Crashed, "no-window");
+    }
     return;
   }
 
@@ -6109,6 +6458,10 @@ void LoomDesktop::embed_application(const std::string& label,
   if (!ok) {
     if (logger_) {
       logger_->warn("reparent " + label + " into central container failed");
+    }
+    if (application_registry_ != nullptr) {
+      application_registry_->update_state(
+          label, loom::integration::ApplicationState::Crashed, "reparent failed");
     }
     return;
   }
@@ -6185,6 +6538,12 @@ void LoomDesktop::embed_application(const std::string& label,
   }
 
   policy_.register_started(label, pid);
+  if (application_registry_ != nullptr) {
+    application_registry_->record_window(label, static_cast<uint64_t>(target),
+                                         pid);
+    application_registry_->update_state(
+        label, loom::integration::ApplicationState::Running, "embedded");
+  }
   // Track the embedded target window so central geometry changes re-parent
   // / resize it safely (P1.2/P1.3).
   set_embedded_target(static_cast<uint64_t>(target));
@@ -6313,6 +6672,10 @@ void LoomDesktop::init_graphics() {
                   regions.size());
     logger_->info(line);
   }
+  record_event("desktop.ready",
+               "regions=" + std::to_string(regions.size()) +
+                   " spatial=" + std::to_string(spatial_panels_.size()) +
+                   " monitors=" + std::to_string(scan_result.outputs.size()));
 }
 
 void LoomDesktop::store_display_scan(const graphics::Monitors::ScanResult& result,
@@ -6333,6 +6696,15 @@ void LoomDesktop::apply_pending_display_change() {
   display_change_pending_ = false;
   const graphics::Monitors::ScanResult result = latest_scan_;
   resize_main_for_display_change(result, true);
+  for (const auto& output : result.outputs) {
+    record_event("desktop.monitor.changed",
+                 "monitor=" + output.name + " width=" +
+                     std::to_string(output.w) + " height=" +
+                     std::to_string(output.h) + " x=" +
+                     std::to_string(output.x) + " y=" +
+                     std::to_string(output.y) + " primary=" +
+                     std::to_string(output.primary ? 1 : 0) + " status=connected");
+  }
 }
 
 void LoomDesktop::revert_fullscreen() {
@@ -6422,6 +6794,7 @@ int silent_x_error_handler(Display*, XErrorEvent*) { return 0; }
 }  // namespace
 
 bool LoomDesktop::pump_until_close(int timeout_ms) {
+  ui_thread_id_ = std::this_thread::get_id();
   Display* dpy = display_.display();
   // Throttled frame-render log timestamp (steady clock); first render
   // prints immediately, then one line every kFrameLogIntervalMs.
@@ -6430,6 +6803,7 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
   auto last_render = begin;
   static std::chrono::steady_clock::time_point last_focus_check{};
   while (true) {
+    process_pending_application_actions();
     poll_scheduler_completion();
     apply_pending_display_change();
     // Border animation follows focus every frame, even when no application is
@@ -6584,7 +6958,9 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
 }
 
 void LoomDesktop::pump_forever() {
+  ui_thread_id_ = std::this_thread::get_id();
   while (true) {
+    process_pending_application_actions();
     apply_pending_display_change();
     Display* dpy = display_.display();
     XSync(dpy, False);

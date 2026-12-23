@@ -12,6 +12,8 @@ struct sqlite3;
 
 namespace loom::platform {
 
+class EventBus;
+
 // Severity <-> text conversions used by the persistence layer.
 const char* severity_to_text(const Severity& severity);
 Severity severity_from_text(const char* text);
@@ -32,6 +34,10 @@ class EventStore : public SchemaStore {
 
   // Appends an event in a single transaction; returns false on error.
   bool add_event(const EventEnvelope& event);
+
+  // Bridges persisted events to the session EventBus. The store does not own
+  // the bus; passing nullptr disables publication.
+  void set_event_bus(EventBus* bus);
 
   // Loads the most recent n events (for recovery / patrol); returns count.
   int load_events(int n, std::vector<EventEnvelope>& out) const;
@@ -63,6 +69,7 @@ class EventStore : public SchemaStore {
  private:
   sqlite3* db_ = nullptr;
   std::string path_;
+  EventBus* bus_ = nullptr;
   mutable std::mutex mutex_;
 };
 

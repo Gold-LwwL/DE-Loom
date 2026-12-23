@@ -121,3 +121,39 @@ desktop_e2e_test OK
 - **数据库迁移**：ObjectStore Schema v2 -> v3（新增空间位置、关系表）
 - **当前 Commit**：`7204e53`（基线）
 - **工作区状态**：31 个文件修改，未提交
+
+## 8. P9-P11 运行时闭环补充
+
+日期：2026-12-22
+
+### 完成内容
+
+- Runtime 统一持有 EventBus，EventStore 和 StateCollector 真实接入。
+- Brain 可查询应用、任务、Worker、对象、显示器和桌面状态。
+- WorkerRegistry 支持四种 execution type 分发。
+- ApplicationRegistry 管理应用身份、能力、PID、窗口 ID 和生命周期。
+- ApplicationWorker 通过 ApplicationRegistry 执行应用操作。
+- 支持按应用 ID 精确关闭嵌入应用。
+- 真实 X11 E2E 验证“打开终端应用”完整链路。
+
+### 测试结果
+
+```text
+CMake Build: PASS
+CTest: PASS 30/30
+X11 E2E: PASS
+Application Lifecycle: PASS
+Brain E2E: PASS
+Worker Dispatch: PASS
+Event Persistence: PASS
+```
+
+### 未完成
+
+- 应用崩溃自动恢复。
+- DocumentWorker 保存/编辑。
+- 对象 inotify 增量同步。
+- 输入法、剪贴板、拖放真实验证。
+- 事件 payload 结构化升级。
+
+详细报告见 `docs/validation/P9-P11-INTEGRATION-REPORT.md`。

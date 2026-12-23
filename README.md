@@ -18,6 +18,28 @@ Environment（DE）项目。它以统一桌面空间、对象模型、时间轴�
     Brain：负责全局观察、协调、任务发布、模型咨询、用户交互和持续巡检；不执行具体业务任务。
 -   不改变用户文件的原生格式和语义。
 
+## P9-P11 运行时闭环
+
+当前分支已完成 Runtime EventBus、WorkerRegistry 和 Application Runtime
+第一轮闭环：
+
+-   `ApplicationRuntime` 统一持有 `EventBus`，`EventStore` 和
+    `StateCollector` 接入同一事件源。
+-   `Brain::state_snapshot()` 可查询应用、任务、Worker、对象、显示器和
+    桌面状态。
+-   `WorkerRegistry` 按 `object_lookup`、`application_action`、
+    `command_execution`、`document_operation` 分发任务。
+-   `ApplicationRegistry` 管理应用身份、能力、PID、窗口 ID 和生命周期；
+    应用操作不再绕过应用管理体系。
+-   真实 X11 E2E 已验证“打开终端应用”从 Brain 到 xterm 嵌入的完整链路。
+
+详细结果见：
+
+-   `docs/implementation/P9-RUNTIME-EVENTBUS-RESULT.md`
+-   `docs/implementation/P10-WORKER-REGISTRY-RESULT.md`
+-   `docs/implementation/P11-APPLICATION-RUNTIME-RESULT.md`
+-   `docs/validation/P9-P11-INTEGRATION-REPORT.md`
+
 ## 重要原则
 
 1.  **先验证，再实现。** X11

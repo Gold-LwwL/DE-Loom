@@ -1,5 +1,6 @@
 #include "loom/desktop/desktop.h"
 #include "loom/desktop/session_runtime.h"
+#include "loom/integration/application_registry.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -163,6 +164,58 @@ int main() {
     assert(completed.result.find("task_id=") != std::string::npos ||
            completed.result.find("object_id=") != std::string::npos);
     assert(!desktop.history_for("task", task_id).empty());
+
+    // P0-2/P0-3 E2E: Brain classifies the request, Scheduler dispatches to
+    // ApplicationWorker, ApplicationRegistry starts the X11 adapter and the
+    // desktop embeds the real xterm window.
+    desktop.enter_command_mode();
+    desktop.exec_command("request 打开一个终端应用");
+    desktop.pump_until_close(50);
+    std::vector<loom::task::Task> app_tasks = session.tasks()->load_all();
+    std::string app_task_id;
+    for (const auto& task : app_tasks) {
+      if (task.execution == "application_action") {
+        app_task_id = task.task_id;
+        break;
+      }
+    }
+    if (app_task_id.empty()) {
+      std::printf("test_desktop_e2e: application task not classified\n");
+      return 1;
+    }
+    desktop.enter_command_mode();
+    desktop.exec_command("approve " + app_task_id);
+    desktop.pump_until_close(50);
+    desktop.enter_command_mode();
+    desktop.exec_command("run");
+    const auto app_deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(10);
+    while (!task_completed(session.tasks(), app_task_id) &&
+           std::chrono::steady_clock::now() < app_deadline) {
+      desktop.pump_until_close(200);
+    }
+    if (!task_completed(session.tasks(), app_task_id) ||
+        desktop.app_runs().empty()) {
+      loom::task::Task failed;
+      session.tasks()->load_task(app_task_id, failed);
+      std::printf("e2e: app task state=%s result=%s\n",
+                  loom::task::to_string(failed.state), failed.result.c_str());
+      std::printf("test_desktop_e2e: application task did not complete\n");
+      return 1;
+    }
+    loom::task::Task app_completed;
+    assert(session.tasks()->load_task(app_task_id, app_completed));
+    assert(app_completed.result.find("application action completed") !=
+           std::string::npos);
+    assert(!desktop.embedded_targets().empty());
+    assert(!desktop.history_for("task", app_task_id).empty());
+    desktop.exec_command("app close");
+    desktop.pump_until_close(200);
+    loom::integration::ApplicationRecord closed_record;
+    assert(desktop.application_registry() != nullptr);
+    assert(desktop.application_registry()->get("xterm", closed_record));
+    assert(closed_record.state ==
+           loom::integration::ApplicationState::Stopped);
 
     const char* hold_ms = std::getenv("LOOM_E2E_HOLD_MS");
     if (hold_ms != nullptr && hold_ms[0] != '\0') {

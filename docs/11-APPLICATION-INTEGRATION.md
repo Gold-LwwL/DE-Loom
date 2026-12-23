@@ -28,5 +28,26 @@ Bridge（最后手段）。
 
 ## 5. 兼容性
 
+应用适配必须区分进程生命周期和 X11 窗口生命周期。进程存在不代表窗口
+已经可以嵌入，窗口关闭也不代表进程一定退出。
+
+## 6. P11 ApplicationRegistry
+
+`ApplicationRegistry` 统一管理：
+
+- 稳定应用 ID 和名称。
+- 可执行文件、PID、X11 Window ID。
+- Adapter 类型和能力列表。
+- 当前状态、启动/停止时间和退出错误。
+
+Adapter 类型：
+
+- `CallbackApplicationAdapter`：Desktop UI 线程回调。
+- `X11ApplicationAdapter`：X11 嵌入应用。
+- `ProcessApplicationAdapter`：普通外部进程。
+
+应用操作必须经过 `ApplicationRegistry::perform()`。关闭操作支持按应用 ID
+精确关闭，避免误关其他嵌入应用。
+
 应用升级可能改变窗口行为和 API。Adapter
 必须声明支持版本，并提供健康检查和降级方式。

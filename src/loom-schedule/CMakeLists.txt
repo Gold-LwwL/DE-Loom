@@ -4,6 +4,8 @@ add_library(loom-schedule STATIC
   src/recipes.cc
   src/gpu_manager.cc
   src/scheduler.cc
+  src/worker_registry.cc
+  src/builtin_workers.cc
   src/timeline.cc
   src/worker_pool.cc
 )

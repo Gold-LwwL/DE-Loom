@@ -120,6 +120,7 @@ class ApplicationRuntime {
 
   // Exposes the runtime-owned event bus (domain events are recorded through it).
   const loom::platform::EventBus& event_bus() const;
+  loom::platform::EventBus& event_bus();
 
  private:
   bool start_modules();

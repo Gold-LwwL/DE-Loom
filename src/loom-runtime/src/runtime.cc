@@ -165,6 +165,8 @@ const loom::platform::EventBus& ApplicationRuntime::event_bus() const {
   return events_;
 }
 
+loom::platform::EventBus& ApplicationRuntime::event_bus() { return events_; }
+
 RuntimeStateSnapshot ApplicationRuntime::state() const {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   return snapshot_;

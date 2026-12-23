@@ -18,7 +18,12 @@ int64_t now_ms() {
 
 Scheduler::Scheduler(task::TaskStore& tasks, int cpu_budget,
                      loom::platform::EventStore* events)
-    : tasks_(tasks), events_(events), pool_(cpu_budget) {}
+    : tasks_(tasks), events_(events), pool_(cpu_budget) {
+  registry_.set_event_sink(
+      [this](const std::string& type, const std::string& payload) {
+        emit_event(type, payload);
+      });
+}
 
 Scheduler::~Scheduler() = default;
 
@@ -74,6 +79,9 @@ bool Scheduler::submit(ExecutionRequest request, std::unique_ptr<Worker> worker)
   if (existing.state != task::TaskState::Approved) {
     return false;
   }
+  if (request.execution_type.empty()) {
+    request.execution_type = existing.execution;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   Entry entry;
   entry.request = std::move(request);
@@ -104,15 +112,21 @@ bool Scheduler::submit(ExecutionRequest request) {
   if (existing.state != task::TaskState::Approved) {
     return false;
   }
-  WorkerFactory factory;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    factory = worker_factory_;
+  if (request.execution_type.empty()) {
+    request.execution_type = existing.execution;
   }
-  if (!factory) {
-    return false;
+  std::unique_ptr<Worker> worker =
+      registry_.create(request, existing);
+  if (worker == nullptr) {
+    WorkerFactory factory;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      factory = worker_factory_;
+    }
+    if (factory) {
+      worker = factory(request, existing);
+    }
   }
-  std::unique_ptr<Worker> worker = factory(request, existing);
   if (worker == nullptr) {
     return false;
   }
@@ -162,6 +176,12 @@ void Scheduler::apply_result(Entry& entry) {
     emit_event("scheduler.failed",
                "task_id=" + entry.request.task_id + " error=" +
                    entry.result.error,
+               entry.request.correlation_id, entry.request.causation_id);
+    emit_event("worker.failed",
+               "task_id=" + entry.request.task_id +
+                   " worker=" + entry.request.worker_name +
+                   " execution_type=" + entry.request.execution_type +
+                   " ok=0 error=" + entry.result.error,
                entry.request.correlation_id, entry.request.causation_id);
   }
   const std::string execution_event =
@@ -225,9 +245,14 @@ Scheduler::RunReport Scheduler::run_until_idle() {
           };
           const std::string correlation_id = entry.request.correlation_id;
           const std::string causation_id = entry.request.causation_id;
-          context->started = [this, id, correlation_id, causation_id]() {
-            emit_event("worker.started", "task_id=" + id, correlation_id,
-                       causation_id);
+          const std::string worker_name = entry.request.worker_name;
+          const std::string execution_type = entry.request.execution_type;
+          context->started = [this, id, worker_name, execution_type,
+                              correlation_id, causation_id]() {
+            emit_event("worker.started",
+                       "task_id=" + id + " worker=" + worker_name +
+                           " execution_type=" + execution_type,
+                       correlation_id, causation_id);
           };
           entry.context = context;
           // Capture the worker before moving it into the pool.
@@ -289,6 +314,9 @@ Scheduler::RunReport Scheduler::run_until_idle() {
       emit_event("worker.completed",
                  "task_id=" + task_id + " ok=" +
                      std::to_string(completed->second.result.ok ? 1 : 0) +
+                     " worker=" + completed->second.request.worker_name +
+                     " execution_type=" +
+                     completed->second.request.execution_type +
                      " output=" + completed->second.result.output,
                  correlation_id, causation_id);
       apply_result(completed->second);

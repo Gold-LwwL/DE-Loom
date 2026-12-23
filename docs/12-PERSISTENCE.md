@@ -42,4 +42,25 @@ Git 不应作为高频运行状态数据库。
 
 ## 6. 备份与导出
 
+备份和导出继续以 SQLite 数据库和事件日志为基础。
+
+## 7. P9-P11 事件桥接
+
+`EventStore` 在写入 SQLite 后把同一事件发布到 Runtime 的 `EventBus`：
+
+```text
+业务模块 -> EventStore -> SQLite
+                    |
+                    v
+                 EventBus
+                    |
+                    v
+              StateCollector
+```
+
+重要事件持久化，状态快照由 StateCollector 在内存中维护。桌面重启后
+`restore_app_runs()` 从 `app.lifecycle` 事件恢复应用时间轴。
+
+当前事件 payload 仍是文本键值格式，尚未升级为结构化 JSON/Protobuf。
+
 提供一致性备份、恢复测试和可读导出。备份恢复必须经过实际演练，不能只验证备份文件存在。

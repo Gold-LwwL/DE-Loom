@@ -122,3 +122,36 @@ Brain 可先作为 `loom-core`
 不要让 X11 UI 线程被文件扫描、模型请求、数据库长事务或任务执行阻塞。X11
 事件和 UI
 状态更新应由明确线程/事件循环管理。跨线程传递不可变消息或受控数据，不共享未保护的可变对象。
+
+## 8. P9-P11 运行时闭环
+
+当前实现使用单一 `ApplicationRuntime` 作为 `EventBus` 所有者：
+
+```text
+ApplicationRuntime
+  -> EventBus
+       -> EventStore
+       -> StateCollector
+            -> Brain
+```
+
+`SessionRuntime` 通过依赖注入把同一总线交给持久化、状态采集和 Brain。
+`EventStore` 在写入 SQLite 后发布到总线；`StateCollector` 订阅总线并维护
+应用、任务、Worker、对象、显示器和桌面状态快照。
+
+任务执行链：
+
+```text
+Brain -> Task -> Approval -> Scheduler -> WorkerRegistry -> Worker
+```
+
+应用执行链：
+
+```text
+ApplicationWorker -> ApplicationRegistry -> ApplicationAdapter
+  -> X11 Reparenting -> Desktop Central Region
+```
+
+`ApplicationWorker` 必须通过 `ApplicationRegistry::perform()` 进入应用
+管理体系，不允许直接操作任意进程。按应用 ID 精确关闭由
+`LoomDesktop::close_embedded_application()` 完成。

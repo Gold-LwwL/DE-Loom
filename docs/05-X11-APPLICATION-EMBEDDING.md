@@ -54,6 +54,26 @@ override-redirect 窗口和 transient dialogs。
 
 ## 7. P0 验收
 
+- xterm 启动并嵌入中央区域。
+- 窗口尺寸随中央区域同步。
+- 应用关闭后窗口和进程释放。
+- 桌面退出时只清理 Loom 自己启动的进程。
+
+## 8. P11 Application Runtime 集成
+
+应用嵌入不再只由 Desktop 私有状态维护：
+
+- `ApplicationRegistry` 保存稳定应用 ID、PID、X11 Window ID、能力和状态。
+- `X11ApplicationAdapter` 把启动、关闭和状态查询转发到 Desktop 的 X11
+  嵌入回调。
+- `ApplicationActionWorker` 通过 `ApplicationRegistry::perform()` 调用
+  应用操作。
+- `LoomDesktop::close_embedded_application(application_id)` 支持按应用 ID
+  精确关闭，不会误关其他嵌入应用。
+
+当前已注册：xterm、terminal、vim、nano、emacs、htop、top、bash、sh、
+firefox、gimp。未安装的应用在启动时会返回明确失败，不会伪装成功。
+
 必须提供可运行原型和测试报告： - 重父化前后窗口树证据。 -
 焦点、键盘、鼠标和尺寸变化结果。 - 菜单、弹窗、对话框行为。 - 至少
 xterm、Emacs、一个复杂 GUI 应用测试。 - NVIDIA 与 Intel

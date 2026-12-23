@@ -12,6 +12,7 @@
 #include "loom/platform/event.h"
 #include "loom/schedule/recipes.h"
 #include "loom/schedule/worker.h"
+#include "loom/schedule/worker_registry.h"
 #include "loom/schedule/worker_pool.h"
 #include "loom/task/task_store.h"
 
@@ -26,6 +27,11 @@ namespace loom::schedule {
 struct ExecutionRequest {
   std::string task_id;
   std::string worker_name;
+  std::string execution_type;
+  std::string request_text;
+  std::string priority = "normal";
+  int64_t created_at_ms = 0;
+  std::map<std::string, std::string> parameters;
   std::vector<std::string> dependencies;
   ResourceRequest resources;
   std::string recipe_id;
@@ -57,6 +63,9 @@ class Scheduler {
       std::function<std::unique_ptr<Worker>(const ExecutionRequest&,
                                             const task::Task&)>;
   void set_worker_factory(WorkerFactory factory);
+
+  WorkerRegistry& registry() { return registry_; }
+  const WorkerRegistry& registry() const { return registry_; }
 
   // Submits an approved task using the registered worker factory.
   bool submit(ExecutionRequest request);
@@ -117,6 +126,7 @@ class Scheduler {
   task::TaskStore& tasks_;
   loom::platform::EventStore* events_ = nullptr;
   WorkerFactory worker_factory_;
+  WorkerRegistry registry_;
   WorkerPool pool_;
   mutable std::mutex mutex_;
   mutable std::mutex event_mutex_;

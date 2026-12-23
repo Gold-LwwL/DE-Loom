@@ -21,6 +21,9 @@
 #include "loom/task/task.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -55,6 +58,10 @@ class Scheduler;
 namespace loom::interaction {
 class ShortcutRegistry;
 class OperationEngine;
+}
+
+namespace loom::integration {
+class ApplicationRegistry;
 }
 
 namespace loom::desktop {
@@ -142,8 +149,11 @@ class LoomDesktop {
   // Launches an embedded application by label (e.g. "xterm", "emacs") and
   // reparents its window into the central container; registers the launched
   // process with the policy. Application switching (P0-C).
-  void embed_application(const std::string& label,
-                         const std::vector<std::string>& launch_args = {});
+  void embed_application(
+      const std::string& label,
+      const std::vector<std::string>& launch_args = {},
+      const std::vector<std::pair<std::string, std::string>>* extra_env =
+          nullptr);
 
   // Embeds the application recorded in the profile (`central_app`), if any.
   // Used at startup so the central viewport restores the user's choice
@@ -200,6 +210,20 @@ class LoomDesktop {
                          loom::schedule::Scheduler* scheduler,
                          loom::interaction::OperationEngine* operations,
                          loom::platform::QuestionStore* questions);
+
+  void set_application_registry(loom::integration::ApplicationRegistry* registry);
+  loom::integration::ApplicationRegistry* application_registry() const {
+    return application_registry_;
+  }
+  bool perform_application_action(
+      const std::string& action, const std::string& application_id,
+      const std::vector<std::string>& args,
+      const std::vector<std::pair<std::string, std::string>>& env,
+      int timeout_ms = 8000, std::string* error = nullptr);
+
+  // Closes only the embedded run(s) belonging to `application_id`. Returns
+  // false when no matching run is currently embedded.
+  bool close_embedded_application(const std::string& application_id);
 
   // Executes one command through the same path as command mode. Intended for
   // integration tests and programmatic desktop control.
@@ -431,6 +455,9 @@ class LoomDesktop {
                            const std::string& correlation_id = "",
                            const std::string& causation_id = "");
   void poll_scheduler_completion();
+  void process_pending_application_actions();
+  bool close_embedded_applications_matching(
+      const std::string* application_id);
   void stop_scheduler();
   void apply_color_overrides();
   void apply_font_size();
@@ -661,6 +688,19 @@ class LoomDesktop {
   std::atomic<bool> scheduler_finished_{false};
   std::mutex scheduler_mutex_;
   std::string scheduler_report_;
+  struct PendingAppAction {
+    std::string action;
+    std::string application_id;
+    std::vector<std::string> args;
+    std::vector<std::pair<std::string, std::string>> env;
+    std::promise<std::pair<bool, std::string>> promise;
+  };
+  loom::integration::ApplicationRegistry* application_registry_ = nullptr;
+  std::unique_ptr<loom::integration::ApplicationRegistry>
+      owned_application_registry_;
+  std::mutex app_action_mutex_;
+  std::deque<std::shared_ptr<PendingAppAction>> pending_app_actions_;
+  std::thread::id ui_thread_id_;
 };
 
 }  // namespace loom::desktop

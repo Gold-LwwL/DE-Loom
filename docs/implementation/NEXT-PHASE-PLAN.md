@@ -142,3 +142,22 @@
 6. **有 WM 候选选择策略**：按“类名/pid 匹配应用标识优先”（ADR-005）。
 7. **GPU 触发条件与策略**：ADR-006 定义的 GPU 加速触发条件是否采纳（当前不引入 GLX/EGL）。
 8. **Spatial 范围**：ADR-002 本阶段仅建源模型/映射/接口骨架，完整 Spatial 后续实现。
+
+## 6. P9-P11 已完成基线（2026-12-22）
+
+以下能力已落地并通过测试：
+
+- Runtime EventBus 统一所有权。
+- StateCollector 真实订阅和实时快照。
+- WorkerRegistry 和四种任务分发。
+- ApplicationRegistry、Adapter 和 X11 嵌入闭环。
+- Brain -> Task -> Scheduler -> Worker -> Application Runtime -> X11 E2E。
+
+## 7. 下一批可直接实施任务
+
+1. 应用崩溃检测和自动恢复策略。
+2. 事件 payload 从文本键值升级为结构化格式。
+3. DocumentWorker 保存、编辑和冲突检查。
+4. 对象 inotify 增量同步和文件移动/删除事件。
+5. 输入法、剪贴板、拖放真实 X11 验证。
+6. Worker 超时后的线程强制回收策略。

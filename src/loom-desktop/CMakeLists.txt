@@ -30,4 +30,5 @@ target_link_libraries(loom-desktop-core PUBLIC
   loom-brain-core
   loom-schedule
   loom-runtime
+  loom-integration
 )
