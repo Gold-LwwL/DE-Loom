@@ -46,6 +46,7 @@
 #include <functional>
 #include <string>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <chrono>
 #include <vector>
@@ -356,7 +357,7 @@ LoomDesktop::LoomDesktop(const DesktopConfig& config, Logging* logger)
   // sized to the monitor). Forcing the main window through a geometry configure
   // under such a WM can be rejected, and the failed configure then cascades to
   // embedded-app rendering (invalid pixmap -> BadDrawable -> segfault).
-  if (fullscreen_mode_ == "auto" && wm_info_.ewmh_supported_) {
+  if (fullscreen_mode_ == "auto" && wm_info_.ewmh_supported()) {
     fullscreen_mode_ = "widget";
   }
   logger_ = logger;
@@ -376,6 +377,10 @@ LoomDesktop::~LoomDesktop() {
   monitor_running_ = false;
   if (monitor_thread_.joinable()) {
     monitor_thread_.join();
+  }
+  if (window_manager_acquired_) {
+    x11::release_substructure_redirect(display_);
+    window_manager_acquired_ = false;
   }
 }
 
@@ -492,6 +497,20 @@ void LoomDesktop::create_layout() {
     // hard-coded desktop constant).
     screen_w = 1920;
     screen_h = 1080;
+  }
+
+  if (!window_manager_acquired_) {
+    std::string wm_error;
+    if (!x11::acquire_substructure_redirect(display_, &wm_error)) {
+      if (logger_ != nullptr) {
+        logger_->error("window manager acquisition failed: " + wm_error);
+      }
+      throw std::runtime_error("cannot become window manager: " + wm_error);
+    }
+    window_manager_acquired_ = true;
+    if (logger_ != nullptr) {
+      logger_->info("window manager: acquired SubstructureRedirect");
+    }
   }
 
   // Unified desktop main window (single unified desktop per docs/04). Owned
@@ -1106,6 +1125,14 @@ void LoomDesktop::init_spatial_panels() {
     int label_h = 0;
     if (make_label_texture(label, label_rgba, label_w, label_h)) {
       panel.renderer->set_hud_texture(label_rgba.data(), label_w, label_h);
+    }
+    // ADR-0007 pause: the central host stays free of GLX children so external
+    // clients are the only windows in the central stacking order. Left/top/
+    // bottom keep the Cairo fallback until Emacs menus and a GTK dialog have
+    // been validated with the real embedding path.
+    if (index == kCentralIndex) {
+      spatial_panels_.push_back(std::move(panel));
+      continue;
     }
     const LayoutContainer& container = layout_[index];
     if (container.window == None || container.w <= 2 || container.h <= 2) {
@@ -6376,11 +6403,21 @@ void LoomDesktop::embed_application(const std::string& label,
   Window target = None;
   const int embed_timeout_ms = 3000;
   const auto begin = std::chrono::steady_clock::now();
+  auto pump_window_manager_requests = [&]() {
+    XEvent event;
+    while (XCheckTypedEvent(dpy, MapRequest, &event)) {
+      handle_window_manager_event(event);
+    }
+    while (XCheckTypedEvent(dpy, ConfigureRequest, &event)) {
+      handle_window_manager_event(event);
+    }
+  };
     auto poll = [&]() {
+      pump_window_manager_requests();
       auto after = discoverer.discover();
       for (const auto& info : after) {
-        if (info.is_viewable && info.pid == static_cast<unsigned long>(pid) &&
-            (target == None)) {
+        if (info.is_viewable && !info.override_redirect &&
+            info.pid == static_cast<unsigned long>(pid) && target == None) {
           target = info.window;
           target_found = true;
           break;
@@ -6398,17 +6435,18 @@ void LoomDesktop::embed_application(const std::string& label,
     }
 
   const pid_t process_alive = ::kill(pid, 0);
-  if (!target_found && process_alive != 0) {
+  if (!target_found && process_alive == 0) {
     // One retry with a shorter timeout.
     target_found = false;
     target = None;
     const int retry_timeout_ms = 1500;
     const auto rbegin = std::chrono::steady_clock::now();
     auto rpoll = [&]() {
+      pump_window_manager_requests();
       auto after = discoverer.discover();
       for (const auto& info : after) {
-        if (info.is_viewable && info.pid == static_cast<unsigned long>(pid) &&
-            (target == None)) {
+        if (info.is_viewable && !info.override_redirect &&
+            info.pid == static_cast<unsigned long>(pid) && target == None) {
           target = info.window;
           target_found = true;
           break;
@@ -6427,7 +6465,7 @@ void LoomDesktop::embed_application(const std::string& label,
   }
   if (!target_found) {
     if (logger_) {
-      if (process_alive != 0) {
+      if (process_alive == 0) {
         logger_->warn(label + " window not found after retry (pid=" +
                       std::to_string(pid) + "); startup failed, no embed");
       } else {
@@ -6786,6 +6824,52 @@ bool LoomDesktop::handle_main_window_event(XEvent& event) {
   return false;
 }
 
+void LoomDesktop::handle_window_manager_event(XEvent& event) {
+  Display* dpy = display_.display();
+  if (event.type == MapRequest) {
+    const Window window = event.xmaprequest.window;
+    XWindowAttributes attrs;
+    if (XGetWindowAttributes(dpy, window, &attrs) != 0) {
+      XMapWindow(dpy, window);
+      XSync(dpy, False);
+    }
+    return;
+  }
+  if (event.type != ConfigureRequest) {
+    return;
+  }
+
+  const Window window = event.xconfigurerequest.window;
+  XWindowAttributes attrs;
+  if (XGetWindowAttributes(dpy, window, &attrs) == 0) {
+    return;
+  }
+  if (attrs.override_redirect) {
+    return;
+  }
+
+  const bool same_geometry =
+      attrs.x == event.xconfigurerequest.x &&
+      attrs.y == event.xconfigurerequest.y &&
+      attrs.width == event.xconfigurerequest.width &&
+      attrs.height == event.xconfigurerequest.height &&
+      attrs.border_width == event.xconfigurerequest.border_width;
+  if (same_geometry) {
+    return;
+  }
+
+  XWindowChanges changes;
+  changes.x = event.xconfigurerequest.x;
+  changes.y = event.xconfigurerequest.y;
+  changes.width = event.xconfigurerequest.width;
+  changes.height = event.xconfigurerequest.height;
+  changes.border_width = event.xconfigurerequest.border_width;
+  changes.sibling = event.xconfigurerequest.above;
+  changes.stack_mode = event.xconfigurerequest.detail;
+  XConfigureWindow(dpy, window, event.xconfigurerequest.value_mask, &changes);
+  XSync(dpy, False);
+}
+
 namespace {
 // Silences BadWindow errors while probing whether an embedded client is
 // still alive (XGetWindowAttributes on a destroyed window would otherwise
@@ -6904,6 +6988,10 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
         break;
       }
       processed_events = true;
+      if (event.type == MapRequest || event.type == ConfigureRequest) {
+        handle_window_manager_event(event);
+        continue;
+      }
       auto main_window_event = [&](const XEvent& ev) {
         switch (ev.type) {
           case ClientMessage:
@@ -6967,6 +7055,9 @@ void LoomDesktop::pump_forever() {
     while (XPending(dpy) > 0) {
       XEvent event;
       XNextEvent(dpy, &event);
+      if (event.type == MapRequest || event.type == ConfigureRequest) {
+        handle_window_manager_event(event);
+      }
       (void)event;
     }
     std::this_thread::yield();

@@ -87,5 +87,24 @@ Environment（DE）项目。它以统一桌面空间、对象模型、时间轴�
 
 ## 开发入口
 
-当前不要直接实现完整 Loom。先执行
-`tasks/P0-TECHNICAL-VALIDATION.md`，提交技术验证报告和最小可运行原型，再决定后续实现细节。
+默认工作分支是 `feature/p0-validation`。当前目标是把 Loom 收成一条可重复
+演示的 X11 会话：Loom 自己是窗口管理器，真实嵌入外部应用，并把协议错误
+修到可验证。不要继续铺新模块，也不要把未验证项写成完成。
+
+## 真机状态
+
+| 能力 | 已在真机验证 | 只在单元测试里 | 未验证 |
+|---|---|---|---|
+| xterm 重父化 | x |  |  |
+| Emacs 重父化 |  |  | x |
+| mpv 重父化 |  |  | x |
+| GIMP/LibreOffice/Firefox |  |  | x |
+| fcitx5 候选窗 |  |  | x |
+| 多屏热插拔 |  |  | x |
+| 剪贴板 |  |  | x |
+| 拖放 |  |  | x |
+| 崩溃后自动拉起应用 |  |  | x |
+| GLX 面板 |  | x |  |
+
+真机验证命令见 `docs/adr/0009-loom-is-the-window-manager.md` 和
+`docs/05-X11-APPLICATION-EMBEDDING.md`。

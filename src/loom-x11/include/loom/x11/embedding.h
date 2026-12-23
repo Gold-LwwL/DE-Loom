@@ -22,6 +22,7 @@ struct WindowInfo {
   unsigned int width = 0;
   unsigned int height = 0;
   std::string wm_class;
+  bool override_redirect = false;
   unsigned long pid = 0;
 };
 

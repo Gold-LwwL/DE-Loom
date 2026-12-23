@@ -52,6 +52,11 @@ add_executable(test_recovery test_recovery.cc)
 target_link_libraries(test_recovery PRIVATE loom-desktop-core)
 add_executable(test_p0_runtime test_p0_runtime.cc)
 target_link_libraries(test_p0_runtime PRIVATE loom-desktop-core)
+add_executable(test_wm_detector test_wm_detector.cc)
+add_executable(test_x11_embedding test_x11_embedding.cc)
+target_link_libraries(test_x11_embedding PRIVATE loom-x11)
+add_executable(test_x11_wm test_x11_wm.cc)
+target_link_libraries(test_x11_wm PRIVATE loom-x11)
 
 target_link_libraries(test_graphics PRIVATE loom-graphics)
 
@@ -95,6 +100,9 @@ add_test(NAME timeline COMMAND test_timeline)
 add_test(NAME crash COMMAND test_crash)
 add_test(NAME recovery COMMAND test_recovery)
 add_test(NAME p0_runtime COMMAND test_p0_runtime)
+add_test(NAME wm_detector COMMAND test_wm_detector)
+add_test(NAME x11_embedding COMMAND test_x11_embedding)
+add_test(NAME x11_wm COMMAND test_x11_wm)
 
 # X11 integration wrappers (P0-F): run the X11 tooling only when a DISPLAY
 # is available and the tool exists; otherwise SKIP so the suite remains

@@ -4,13 +4,14 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
+#include <atomic>
 #include <cstring>
+#include <string>
 
 namespace loom::x11 {
 
 namespace {
 
-// Reads an atom property value as UTF-8 text (used for root WM_CLASS).
 std::string string_property(Display* dpy, Window window, const char* atom_name) {
   Atom atom = XInternAtom(dpy, atom_name, False);
   if (atom == None) {
@@ -31,14 +32,10 @@ std::string string_property(Display* dpy, Window window, const char* atom_name) 
   return {};
 }
 
-// Atom presence check for EWMH client-shell metadata. XGetProperty on the
-// root window reports an atom when the server has stored it there (classic
-// window managers set WM_CLASS/WM_EXIT; compositors set _NET_SUPPORTING_WM_CM,
-// Xwayland sets _NET_WM_CLIENT_LIST, etc.). This build has no atom-by-name
-// lookup (XGetAtom), so presence is probed by property read on the root.
-bool atom_present(Display* dpy, Window window, const char* atom_name) {
+bool read_window_property(Display* dpy, Window window, const char* atom_name,
+                          Window* out) {
   Atom atom = XInternAtom(dpy, atom_name, False);
-  if (atom == None) {
+  if (atom == None || out == nullptr) {
     return false;
   }
   Atom actual_type = None;
@@ -47,14 +44,26 @@ bool atom_present(Display* dpy, Window window, const char* atom_name) {
   unsigned long bytes_after = 0;
   unsigned char* data = nullptr;
   const int status =
-      XGetWindowProperty(dpy, window, atom, 0, 1, False, AnyPropertyType,
+      XGetWindowProperty(dpy, window, atom, 0, 1, False, XA_WINDOW,
                          &actual_type, &actual_format, &nitems, &bytes_after,
                          &data);
-  if (status != Success || data == nullptr || nitems == 0) {
+  if (status != Success || data == nullptr || actual_format != 32 ||
+      nitems != 1) {
+    if (data != nullptr) {
+      XFree(data);
+    }
     return false;
   }
+  *out = reinterpret_cast<Window*>(data)[0];
   XFree(data);
-  return true;
+  return *out != None;
+}
+
+std::atomic<int> g_acquire_error_code{0};
+
+int acquire_error_handler(Display*, XErrorEvent* event) {
+  g_acquire_error_code.store(event->error_code);
+  return 0;
 }
 
 }  // namespace
@@ -63,28 +72,77 @@ WmDetector::WmDetector(DisplayConnection& display) : display_(display) {}
 
 WmInfo WmDetector::info() const {
   Display* dpy = display_.display();
+  const int screen = display_.screen();
+  Window root = RootWindow(dpy, screen);
   WmInfo info;
-  Window root = DefaultRootWindow(dpy);
 
-  // Coarse EWMH/window-manager presence: WM_CLASS on the root is set by
-  // classic window managers and compositors.
-  info.root_wm_class_ = string_property(dpy, root, "WM_CLASS");
+  Window wm_window = None;
+  if (!read_window_property(dpy, root, "_NET_SUPPORTING_WM_CHECK",
+                            &wm_window)) {
+    info.detection_error_ = "root _NET_SUPPORTING_WM_CHECK missing";
+    return info;
+  }
 
-  // WM_CM support: compositors advertise _NET_SUPPORTING_WM_CM; WM_CM atoms
-  // are stored as root properties too. This is the signal that a client
-  // fullscreen should be requested through XCHI_BASE_REDIRECT (EWMH client
-  // shell) instead of raw window geometry or override-redirect.
-  info.wm_cm_supported_ = atom_present(dpy, root, "_NET_SUPPORTING_WM_CM") ||
-                          atom_present(dpy, root, "WM_CM");
-  // Classic window managers advertise WM_ACTION/WM_EXIT through root
-  // properties; presence implies an EWMH-aware classic WM.
-  info.wm_action_supported_ = atom_present(dpy, root, "WM_ACTION") ||
-                               atom_present(dpy, root, "WM_EXIT");
-  // Server advertises EWMH client-shell metadata overall (coarse EWMH signal).
-  info.ewmh_supported_ = !info.root_wm_class_.empty() ||
-                         info.wm_cm_supported_;
+  XWindowAttributes attrs;
+  if (XGetWindowAttributes(dpy, wm_window, &attrs) == 0) {
+    info.detection_error_ = "WM check window does not exist";
+    return info;
+  }
+
+  Window self = None;
+  if (!read_window_property(dpy, wm_window, "_NET_SUPPORTING_WM_CHECK",
+                            &self) || self != wm_window) {
+    info.detection_error_ = "WM check window does not point to itself";
+    return info;
+  }
+
+  info.ewmh_supported_ = true;
+  info.wm_check_window_ = wm_window;
+  info.wm_name_ = string_property(dpy, wm_window, "_NET_WM_NAME");
+  if (info.wm_name_.empty()) {
+    info.wm_name_ = string_property(dpy, wm_window, "WM_NAME");
+  }
+
+  const std::string cm_atom_name =
+      "_NET_WM_CM_S" + std::to_string(screen);
+  Atom cm_atom = XInternAtom(dpy, cm_atom_name.c_str(), False);
+  if (cm_atom != None && XGetSelectionOwner(dpy, cm_atom) != None) {
+    info.compositor_selected_ = true;
+  }
 
   return info;
+}
+
+bool acquire_substructure_redirect(DisplayConnection& display,
+                                   std::string* error) {
+  Display* dpy = display.display();
+  Window root = RootWindow(dpy, display.screen());
+  g_acquire_error_code.store(0);
+  XErrorHandler previous = XSetErrorHandler(acquire_error_handler);
+  XSelectInput(dpy, root, SubstructureRedirectMask | SubstructureNotifyMask);
+  XSync(dpy, False);
+  XSetErrorHandler(previous);
+
+  const int code = g_acquire_error_code.load();
+  if (code == BadAccess) {
+    if (error != nullptr) {
+      *error = "another window manager owns SubstructureRedirect";
+    }
+    return false;
+  }
+  if (code != 0) {
+    if (error != nullptr) {
+      *error = "XSelectInput failed with X error " + std::to_string(code);
+    }
+    return false;
+  }
+  return true;
+}
+
+void release_substructure_redirect(DisplayConnection& display) {
+  Display* dpy = display.display();
+  XSelectInput(dpy, RootWindow(dpy, display.screen()), 0);
+  XSync(dpy, False);
 }
 
 }  // namespace loom::x11

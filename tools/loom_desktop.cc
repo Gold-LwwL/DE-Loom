@@ -75,12 +75,11 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long>(geo.height), geo.x, geo.y);
     std::printf("  main window x=x=%d y=%d w=%d h=%d\n",
                 geo.x, geo.y, geo.width, geo.height);
-    std::printf("  wm ewmh=%d wm_cm=%d wm_action=%d wm_exit=%d supports_wm=%d\n",
+    std::printf("  wm ewmh=%d compositor=%d supports_wm=%d name=%s error=%s\n",
                 static_cast<int>(wm.ewmh_supported()),
-                static_cast<int>(wm.wm_cm_supported()),
-                static_cast<int>(wm.wm_action_supported()),
-                static_cast<int>(wm.wm_exit_supported()),
-                static_cast<int>(wm.supports_window_management()));
+                static_cast<int>(wm.compositor_supported()),
+                static_cast<int>(wm.supports_window_management()),
+                wm.wm_name().c_str(), wm.detection_error().c_str());
     std::printf("  fullscreen state: %s\n", desktop.fullscreen_state().c_str());
     for (int i = 0; i < 5; ++i) {
       const auto& c = desktop.container(i);

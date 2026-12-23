@@ -270,6 +270,9 @@ class LoomDesktop {
   bool spatial_enabled() const { return spatial_enabled_; }
   std::size_t spatial_panel_count() const { return spatial_panels_.size(); }
 
+  // True when Loom owns SubstructureRedirect on the root window.
+  bool window_manager_acquired() const { return window_manager_acquired_; }
+
   // Pumps the main window event loop until the window is closed or
   // destroyed (WM_DELETE_WINDOW). If timeout_ms > 0, closes cleanly after
   // the deadline (used by validation runs; same close path).
@@ -315,6 +318,7 @@ class LoomDesktop {
   // WM_UNMAPPING / UnmapNotify, MapNotify, ConfigureNotify and window
   // close/destroy. Returns true when the event is consumed by the desktop.
   bool handle_main_window_event(XEvent& event);
+  void handle_window_manager_event(XEvent& event);
 
   // Releases the current fullscreen mapping (WM_UNMAPPING / UnmapNotify):
   // clears the fullscreen state and restores pointer focus to the main window.
@@ -560,6 +564,7 @@ class LoomDesktop {
   };
   std::vector<SpatialPanelState> spatial_panels_;
   bool spatial_enabled_ = false;
+  bool window_manager_acquired_ = false;
   std::chrono::steady_clock::time_point spatial_start_time_;
 
   // ADR-0008: timeline region state (index 4). The view keeps a time window

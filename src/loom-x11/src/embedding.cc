@@ -71,9 +71,9 @@ std::vector<WindowInfo> WindowDiscoverer::discover() const {
 
   std::vector<WindowInfo> infos;
 
-  // Top-level clients: direct children of the root window. With a window
-  // manager running, clients are still direct children (they live under the
-  // frame); override_redirect windows are excluded.
+  // Top-level children of the root window. With a reparenting window manager,
+  // client windows may live under frames; this discoverer records the true
+  // current parent for each child instead of assuming the root.
   Window root_return = None;
   Window parent_return = None;
   Window* children = nullptr;
@@ -101,20 +101,15 @@ std::vector<WindowInfo> WindowDiscoverer::discover() const {
         info.y = attrs.y;
         info.width = attrs.width;
         info.height = attrs.height;
+        info.override_redirect = attrs.override_redirect != 0;
       }
 
       std::string name = read_atom_property(dpy, child, "_NET_WM_NAME");
       if (name.empty()) {
         name = read_atom_property(dpy, child, "WM_NAME");
       }
-      std::string class_name = read_atom_property(dpy, child, "_NET_WM_CLASS");
-      if (class_name.empty()) {
-        class_name = read_atom_property(dpy, child, "WM_CLASS");
-      }
-      info.wm_class = class_name;
-      if (info.name.empty()) {
-        info.name = class_name;
-      }
+      info.name = name;
+      info.wm_class = read_atom_property(dpy, child, "WM_CLASS");
       info.pid = read_pid_property(dpy, child);
       infos.push_back(info);
     }
@@ -134,6 +129,14 @@ bool ReparentEngine::attach(Window host_window, Window client_window, int x,
                             int y, unsigned int width, unsigned int height) {
   Display* dpy = display_.display();
   if (host_window == None || client_window == None) {
+    return false;
+  }
+
+  XWindowAttributes client_attrs;
+  if (XGetWindowAttributes(dpy, client_window, &client_attrs) == 0) {
+    return false;
+  }
+  if (client_attrs.override_redirect) {
     return false;
   }
 
@@ -166,8 +169,24 @@ bool ReparentEngine::attach(Window host_window, Window client_window, int x,
     XUnmapWindow(dpy, client_window);
     XSync(dpy, False);
 
-    // Xlib Status: nonzero = success, zero = failure.
-    if (XReparentWindow(dpy, client_window, host_window, 0, 0) == 0) {
+    const int error_before = last_x_error_serial();
+    XReparentWindow(dpy, client_window, host_window, 0, 0);
+    XSync(dpy, False);
+    if (last_x_error_serial() != error_before) {
+      return false;
+    }
+    Window root_return = None;
+    Window parent_return = None;
+    Window* children = nullptr;
+    unsigned int child_count = 0;
+    if (XQueryTree(dpy, client_window, &root_return, &parent_return, &children,
+                   &child_count) == 0) {
+      return false;
+    }
+    if (children != nullptr) {
+      XFree(children);
+    }
+    if (parent_return != host_window) {
       return false;
     }
     XMapWindow(dpy, client_window);
@@ -185,6 +204,21 @@ bool ReparentEngine::attach(Window host_window, Window client_window, int x,
   }
   XRaiseWindow(dpy, client_window);
   XSync(dpy, False);
+
+  Window root_return = None;
+  Window parent_return = None;
+  Window* children = nullptr;
+  unsigned int child_count = 0;
+  if (XQueryTree(dpy, client_window, &root_return, &parent_return, &children,
+                 &child_count) == 0) {
+    return false;
+  }
+  if (children != nullptr) {
+    XFree(children);
+  }
+  if (parent_return != host_window) {
+    return false;
+  }
   return true;
 }
 
@@ -198,14 +232,30 @@ bool ReparentEngine::detach(Window client_window, int x, int y,
   XWindowChanges changes;
   changes.width = static_cast<int>(width);
   changes.height = static_cast<int>(height);
-  // Xlib Status: nonzero = success, zero = failure.
   if (XConfigureWindow(dpy, client_window, CWWidth | CWHeight, &changes) == 0) {
     return false;
   }
 
   Window root = DefaultRootWindow(dpy);
   // Move the client back to the root (temporary parent is the display root).
-  if (XReparentWindow(dpy, client_window, root, x, y) == 0) {
+  const int error_before = last_x_error_serial();
+  XReparentWindow(dpy, client_window, root, x, y);
+  XSync(dpy, False);
+  if (last_x_error_serial() != error_before) {
+    return false;
+  }
+  Window root_return = None;
+  Window parent_return = None;
+  Window* children = nullptr;
+  unsigned int child_count = 0;
+  if (XQueryTree(dpy, client_window, &root_return, &parent_return, &children,
+                 &child_count) == 0) {
+    return false;
+  }
+  if (children != nullptr) {
+    XFree(children);
+  }
+  if (parent_return != root) {
     return false;
   }
   XMapWindow(dpy, client_window);
@@ -237,7 +287,24 @@ bool ReparentEngine::detach_to_root(Window client_window) {
   }
 
   // Move the client back to the root, preserving its current geometry.
-  if (XReparentWindow(dpy, client_window, root, attrs.x, attrs.y) == 0) {
+  const int error_before = last_x_error_serial();
+  XReparentWindow(dpy, client_window, root, attrs.x, attrs.y);
+  XSync(dpy, False);
+  if (last_x_error_serial() != error_before) {
+    return false;
+  }
+  Window root_return = None;
+  Window parent_return = None;
+  Window* children_after = nullptr;
+  unsigned int child_count_after = 0;
+  if (XQueryTree(dpy, client_window, &root_return, &parent_return,
+                 &children_after, &child_count_after) == 0) {
+    return false;
+  }
+  if (children_after != nullptr) {
+    XFree(children_after);
+  }
+  if (parent_return != root) {
     return false;
   }
   XMapWindow(dpy, client_window);
