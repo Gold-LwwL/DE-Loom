@@ -378,10 +378,14 @@ LoomDesktop::~LoomDesktop() {
   if (monitor_thread_.joinable()) {
     monitor_thread_.join();
   }
-  if (window_manager_acquired_) {
-    x11::release_substructure_redirect(display_);
-    window_manager_acquired_ = false;
+  if (application_host_) {
+    application_host_.reset();
   }
+  if (window_manager_) {
+    window_manager_->shutdown();
+    window_manager_.reset();
+  }
+  window_manager_acquired_ = false;
 }
 
 void LoomDesktop::apply_fullscreen_mode() {
@@ -463,6 +467,9 @@ void LoomDesktop::apply_fullscreen_mode() {
 
 
 
+// Index of the central (application-host) layout container.
+constexpr int kCentralIndex = 2;
+
 void LoomDesktop::create_layout() {
   Display* dpy = display_.display();
   int screen = display_.screen();
@@ -497,20 +504,6 @@ void LoomDesktop::create_layout() {
     // hard-coded desktop constant).
     screen_w = 1920;
     screen_h = 1080;
-  }
-
-  if (!window_manager_acquired_) {
-    std::string wm_error;
-    if (!x11::acquire_substructure_redirect(display_, &wm_error)) {
-      if (logger_ != nullptr) {
-        logger_->error("window manager acquisition failed: " + wm_error);
-      }
-      throw std::runtime_error("cannot become window manager: " + wm_error);
-    }
-    window_manager_acquired_ = true;
-    if (logger_ != nullptr) {
-      logger_->info("window manager: acquired SubstructureRedirect");
-    }
   }
 
   // Unified desktop main window (single unified desktop per docs/04). Owned
@@ -575,6 +568,28 @@ void LoomDesktop::create_layout() {
     }
   }
 
+  // Initialize the standalone window manager only after the desktop's own
+  // main window and layout containers exist. This avoids managing Loom's own
+  // shell windows as external clients while still owning the root redirect
+  // before any application window is mapped.
+  window_manager_ = std::make_unique<WindowManager>(display_, main_window_id_);
+  window_manager_->set_host_window(layout_[kCentralIndex].window);
+  std::string wm_error;
+  if (!window_manager_->initialize(&wm_error)) {
+    if (logger_ != nullptr) {
+      logger_->error("window manager initialization failed: " + wm_error);
+    }
+    throw std::runtime_error("cannot become window manager: " + wm_error);
+  }
+  window_manager_acquired_ = window_manager_->owns_redirect();
+  application_host_ =
+      std::make_unique<ApplicationHost>(display_, *window_manager_,
+                                        application_registry_);
+  wm_info_ = x11::WmDetector(display_).info();
+  if (logger_ != nullptr) {
+    logger_->info("window manager: standalone WM initialized");
+  }
+
   // Apply the fullscreen mode (main window geometry / override state /
   // input focus for the fullscreen mapping).
   apply_fullscreen_mode();
@@ -591,9 +606,6 @@ void LoomDesktop::create_layout() {
                    std::to_string(screen_h));
   install_shortcut_grabs();
 }
-
-// Index of the central (application-host) layout container.
-constexpr int kCentralIndex = 2;
 
 std::string LoomDesktop::fullscreen_state() const {
   std::string state = fullscreen_mode_;
@@ -1269,12 +1281,54 @@ void LoomDesktop::restore_app_runs() {
   }
 }
 
+namespace {
+Window parent_of(Display* display, Window window) {
+  Window root = None;
+  Window parent = None;
+  Window* children = nullptr;
+  unsigned int child_count = 0;
+  if (window == None ||
+      XQueryTree(display, window, &root, &parent, &children, &child_count) == 0) {
+    return None;
+  }
+  if (children != nullptr) {
+    XFree(children);
+  }
+  return parent;
+}
+}  // namespace
+
 void LoomDesktop::poll_embedded_windows() {
   if (embedded_pids_.empty()) {
     return;
   }
-  loom::x11::WindowDiscoverer discoverer(display_);
-  const std::vector<loom::x11::WindowInfo> windows = discoverer.discover();
+  std::vector<loom::x11::WindowInfo> windows;
+  if (window_manager_ != nullptr) {
+    for (Window client : window_manager_->registry().clients()) {
+      XWindowAttributes attributes{};
+      if (!XGetWindowAttributes(display_.display(), client, &attributes)) {
+        continue;
+      }
+      loom::x11::WindowInfo info;
+      info.window = client;
+      info.parent = parent_of(display_.display(), client);
+      info.is_viewable = attributes.map_state == IsViewable;
+      info.x = attributes.x;
+      info.y = attributes.y;
+      info.width = static_cast<unsigned int>(attributes.width);
+      info.height = static_cast<unsigned int>(attributes.height);
+      info.override_redirect = attributes.override_redirect != 0;
+      if (const auto* managed = window_manager_->registry().find(client)) {
+        info.name = managed->title;
+        info.wm_class = managed->wm_class;
+        info.pid = static_cast<unsigned long>(managed->pid);
+      }
+      windows.push_back(info);
+    }
+  } else {
+    loom::x11::WindowDiscoverer discoverer(display_);
+    windows = discoverer.discover();
+  }
 
   // Collect the windows already represented by an activity interval.
   std::vector<uint64_t> known_windows;
@@ -4464,12 +4518,57 @@ void LoomDesktop::run_desktop_command(const std::string& line) {
       feedback("环境变量已设置: " + label + " (" + std::to_string(updated) + ")");
       return;
     }
-    // `app[<name>] close` closes the embedded application.
+    // `app[<name>] switch|activate` switches the visible central app.
+    if (sub == "switch" || sub == "activate") {
+      if (application_host_ != nullptr && application_host_->find(label) != nullptr) {
+        application_host_->activate(label);
+        central_app_ = label;
+        save_profile();
+        focus_embedded_application();
+        record_event("desktop.app", "switch app=" + label);
+        feedback("已切换到应用: " + label);
+      } else {
+        feedback("应用尚未嵌入: " + label);
+      }
+      return;
+    }
+    // `app[<name>] hide` hides one embedded app without destroying it.
+    if (sub == "hide") {
+      if (application_host_ != nullptr && application_host_->find(label) != nullptr) {
+        application_host_->hide(label, true);
+        record_event("desktop.app", "hide app=" + label);
+        feedback("已隐藏应用: " + label);
+      } else {
+        feedback("应用尚未嵌入: " + label);
+      }
+      return;
+    }
+    // `app[<name>] restore` restores one hidden app.
+    if (sub == "restore") {
+      if (application_host_ != nullptr && application_host_->find(label) != nullptr) {
+        application_host_->hide(label, false);
+        application_host_->activate(label);
+        central_app_ = label;
+        save_profile();
+        record_event("desktop.app", "show app=" + label);
+        feedback("已恢复应用: " + label);
+      } else {
+        feedback("应用尚未嵌入: " + label);
+      }
+      return;
+    }
+    // `app[<name>] close` closes one embedded application.
     if (sub == "close" || sub == "none") {
-      close_embedded_applications();
-      save_profile();
-      record_event("desktop.app", "close");
-      feedback("已关闭中央嵌入应用");
+      if (application_host_ != nullptr && application_host_->find(label) != nullptr) {
+        application_host_->close(label);
+        record_event("desktop.app", "close app=" + label);
+        feedback("已请求关闭应用: " + label);
+      } else {
+        close_embedded_applications();
+        save_profile();
+        record_event("desktop.app", "close");
+        feedback("已关闭中央嵌入应用");
+      }
       return;
     }
     // `app[<name>] show` prints the effective launch configuration.
@@ -6188,6 +6287,15 @@ bool LoomDesktop::close_embedded_applications_matching(
                        }),
         embedded_pids_.end());
   }
+  if (application_host_ != nullptr) {
+    if (application_id == nullptr) {
+      for (const std::string& id : application_host_->applications()) {
+        application_host_->remove(id);
+      }
+    } else {
+      application_host_->remove(*application_id);
+    }
+  }
   if (application_id == nullptr || central_app_ == *application_id) {
     central_app_.clear();
   }
@@ -6195,6 +6303,11 @@ bool LoomDesktop::close_embedded_applications_matching(
 }
 
 void LoomDesktop::focus_embedded_application() {
+  if (application_host_ != nullptr && !application_host_->active().empty()) {
+    application_host_->activate(application_host_->active());
+    XSync(display_.display(), False);
+    return;
+  }
   if (!embedded_targets_.empty()) {
     XSetInputFocus(display_.display(), embedded_targets_.back(),
                    RevertToParent, CurrentTime);
@@ -6401,7 +6514,7 @@ void LoomDesktop::embed_application(const std::string& label,
   loom::x11::WindowDiscoverer discoverer(display_);
   bool target_found = false;
   Window target = None;
-  const int embed_timeout_ms = 3000;
+  const int embed_timeout_ms = 20000;
   const auto begin = std::chrono::steady_clock::now();
   auto pump_window_manager_requests = [&]() {
     XEvent event;
@@ -6412,16 +6525,31 @@ void LoomDesktop::embed_application(const std::string& label,
       handle_window_manager_event(event);
     }
   };
+    auto find_target = [&]() -> Window {
+      if (window_manager_ != nullptr) {
+        for (Window client : window_manager_->registry().clients()) {
+          const auto* managed = window_manager_->registry().find(client);
+          XWindowAttributes attributes{};
+          if (managed != nullptr && managed->pid == pid &&
+              XGetWindowAttributes(dpy, client, &attributes) &&
+              attributes.map_state == IsViewable) {
+            return client;
+          }
+        }
+      }
+      for (const auto& info : discoverer.discover()) {
+        if (info.is_viewable && !info.override_redirect &&
+            info.pid == static_cast<unsigned long>(pid)) {
+          return info.window;
+        }
+      }
+      return None;
+    };
     auto poll = [&]() {
       pump_window_manager_requests();
-      auto after = discoverer.discover();
-      for (const auto& info : after) {
-        if (info.is_viewable && !info.override_redirect &&
-            info.pid == static_cast<unsigned long>(pid) && target == None) {
-          target = info.window;
-          target_found = true;
-          break;
-        }
+      if (target == None) {
+        target = find_target();
+        target_found = target != None;
       }
     };
     while (!target_found) {
@@ -6439,18 +6567,13 @@ void LoomDesktop::embed_application(const std::string& label,
     // One retry with a shorter timeout.
     target_found = false;
     target = None;
-    const int retry_timeout_ms = 1500;
+    const int retry_timeout_ms = 5000;
     const auto rbegin = std::chrono::steady_clock::now();
     auto rpoll = [&]() {
       pump_window_manager_requests();
-      auto after = discoverer.discover();
-      for (const auto& info : after) {
-        if (info.is_viewable && !info.override_redirect &&
-            info.pid == static_cast<unsigned long>(pid) && target == None) {
-          target = info.window;
-          target_found = true;
-          break;
-        }
+      if (target == None) {
+        target = find_target();
+        target_found = target != None;
       }
     };
     while (!target_found) {
@@ -6586,6 +6709,9 @@ void LoomDesktop::embed_application(const std::string& label,
   // / resize it safely (P1.2/P1.3).
   set_embedded_target(static_cast<uint64_t>(target));
   embedded_pids_.emplace_back(static_cast<uint64_t>(target), pid);
+  if (application_host_ != nullptr) {
+    application_host_->attach(label, pid, target);
+  }
   sync_embedded_applications();
   {
     const int64_t start_ms =
@@ -6825,49 +6951,9 @@ bool LoomDesktop::handle_main_window_event(XEvent& event) {
 }
 
 void LoomDesktop::handle_window_manager_event(XEvent& event) {
-  Display* dpy = display_.display();
-  if (event.type == MapRequest) {
-    const Window window = event.xmaprequest.window;
-    XWindowAttributes attrs;
-    if (XGetWindowAttributes(dpy, window, &attrs) != 0) {
-      XMapWindow(dpy, window);
-      XSync(dpy, False);
-    }
-    return;
+  if (window_manager_ != nullptr) {
+    window_manager_->handle_event(event);
   }
-  if (event.type != ConfigureRequest) {
-    return;
-  }
-
-  const Window window = event.xconfigurerequest.window;
-  XWindowAttributes attrs;
-  if (XGetWindowAttributes(dpy, window, &attrs) == 0) {
-    return;
-  }
-  if (attrs.override_redirect) {
-    return;
-  }
-
-  const bool same_geometry =
-      attrs.x == event.xconfigurerequest.x &&
-      attrs.y == event.xconfigurerequest.y &&
-      attrs.width == event.xconfigurerequest.width &&
-      attrs.height == event.xconfigurerequest.height &&
-      attrs.border_width == event.xconfigurerequest.border_width;
-  if (same_geometry) {
-    return;
-  }
-
-  XWindowChanges changes;
-  changes.x = event.xconfigurerequest.x;
-  changes.y = event.xconfigurerequest.y;
-  changes.width = event.xconfigurerequest.width;
-  changes.height = event.xconfigurerequest.height;
-  changes.border_width = event.xconfigurerequest.border_width;
-  changes.sibling = event.xconfigurerequest.above;
-  changes.stack_mode = event.xconfigurerequest.detail;
-  XConfigureWindow(dpy, window, event.xconfigurerequest.value_mask, &changes);
-  XSync(dpy, False);
 }
 
 namespace {
@@ -6988,8 +7074,10 @@ bool LoomDesktop::pump_until_close(int timeout_ms) {
         break;
       }
       processed_events = true;
+      if (window_manager_ != nullptr) {
+        window_manager_->handle_event(event);
+      }
       if (event.type == MapRequest || event.type == ConfigureRequest) {
-        handle_window_manager_event(event);
         continue;
       }
       auto main_window_event = [&](const XEvent& ev) {
@@ -7055,10 +7143,9 @@ void LoomDesktop::pump_forever() {
     while (XPending(dpy) > 0) {
       XEvent event;
       XNextEvent(dpy, &event);
-      if (event.type == MapRequest || event.type == ConfigureRequest) {
-        handle_window_manager_event(event);
+      if (window_manager_ != nullptr) {
+        window_manager_->handle_event(event);
       }
-      (void)event;
     }
     std::this_thread::yield();
   }

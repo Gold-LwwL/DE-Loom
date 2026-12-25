@@ -57,6 +57,8 @@ add_executable(test_x11_embedding test_x11_embedding.cc)
 target_link_libraries(test_x11_embedding PRIVATE loom-x11)
 add_executable(test_x11_wm test_x11_wm.cc)
 target_link_libraries(test_x11_wm PRIVATE loom-x11)
+add_executable(test_window_manager test_window_manager.cc)
+target_link_libraries(test_window_manager PRIVATE loom-desktop-core)
 
 target_link_libraries(test_graphics PRIVATE loom-graphics)
 
@@ -103,6 +105,7 @@ add_test(NAME p0_runtime COMMAND test_p0_runtime)
 add_test(NAME wm_detector COMMAND test_wm_detector)
 add_test(NAME x11_embedding COMMAND test_x11_embedding)
 add_test(NAME x11_wm COMMAND test_x11_wm)
+add_test(NAME window_manager COMMAND test_window_manager)
 
 # X11 integration wrappers (P0-F): run the X11 tooling only when a DISPLAY
 # is available and the tool exists; otherwise SKIP so the suite remains

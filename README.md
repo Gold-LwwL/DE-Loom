@@ -40,6 +40,21 @@ Environment（DE）项目。它以统一桌面空间、对象模型、时间轴�
 -   `docs/implementation/P11-APPLICATION-RUNTIME-RESULT.md`
 -   `docs/validation/P9-P11-INTEGRATION-REPORT.md`
 
+## P1.1 Window Manager 与 Application Host
+
+-   新增独立 `WindowManager`：持有 root `SubstructureRedirect`、`WM_Sn`
+    selection、窗口注册表、焦点管理和基础 ICCCM/EWMH 属性。
+-   新增 `ApplicationHost`：管理多个应用实例的嵌入、切换、隐藏、恢复、
+    尺寸同步和关闭请求。
+-   Desktop 在 standalone 模式下初始化 WM；已有 WM 时明确报错，不再静默
+    降级为不完整 Widget 模式。
+-   应用窗口按类型区分主窗口、Dialog、Transient 和 override-redirect，
+    避免把菜单、Tooltip 等辅助窗口错误嵌入中央区域。
+-   WM 退出时把仍存在的外部窗口恢复到 root，并释放 selection 和 EWMH
+    属性。
+
+详细验收见 `docs/implementation/P1.1-WM-APPLICATION-HOST-RESULT.md`。
+
 ## 重要原则
 
 1.  **先验证，再实现。** X11

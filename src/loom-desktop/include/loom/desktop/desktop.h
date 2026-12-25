@@ -15,6 +15,8 @@
 #include "loom/x11/window.h"
 #include "loom/x11/wm.h"
 #include "loom/x11/embedding.h"
+#include "loom/desktop/window_manager.h"
+#include "loom/desktop/application_host.h"
 
 #include "loom/platform/event.h"
 #include "loom/object/object.h"
@@ -272,6 +274,8 @@ class LoomDesktop {
 
   // True when Loom owns SubstructureRedirect on the root window.
   bool window_manager_acquired() const { return window_manager_acquired_; }
+  WindowManager* window_manager() const { return window_manager_.get(); }
+  ApplicationHost* application_host() const { return application_host_.get(); }
 
   // Pumps the main window event loop until the window is closed or
   // destroyed (WM_DELETE_WINDOW). If timeout_ms > 0, closes cleanly after
@@ -484,6 +488,8 @@ class LoomDesktop {
   // whole desktop lifetime).
   std::unique_ptr<x11::BasicWindow> main_window_;
   Window main_window_id_ = None;
+  std::unique_ptr<WindowManager> window_manager_;
+  std::unique_ptr<ApplicationHost> application_host_;
 
   // Tracked geometry of the main window (for configure/display change
   // sync) and fullscreen request state.

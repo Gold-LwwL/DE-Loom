@@ -10,6 +10,8 @@ add_library(loom-desktop-core STATIC
   src/embedding_policy.cc
   src/input_method.cc
   src/logging.cc
+  src/window_manager.cc
+  src/application_host.cc
 )
 
 target_include_directories(loom-desktop-core PUBLIC
